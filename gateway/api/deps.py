@@ -54,7 +54,11 @@ def build_runtime() -> tuple[GatewayService, Authenticator]:
     sessions = create_session_factory(engine)
     store = PostgresStore(sessions)
     ledger = PostgresLedger(sessions)
-    redis_client = redis.from_url(settings.redis_url)
+    redis_client = redis.from_url(
+        settings.redis_url,
+        socket_connect_timeout=settings.redis_socket_connect_timeout_seconds,
+        socket_timeout=settings.redis_socket_timeout_seconds,
+    )
     if settings.simulator_base_url:
         provider: Any = HTTPProviderAdapter(settings.simulator_base_url)
     elif settings.simulator_enabled:

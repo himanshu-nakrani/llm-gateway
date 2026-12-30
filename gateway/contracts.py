@@ -239,6 +239,8 @@ class ProviderFailure(Exception):
         retryable: bool = False,
         retry_after_ms: int | None = None,
         usage: Usage | None = None,
+        status_code: int | None = None,
+        explicit_rejection: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -246,6 +248,8 @@ class ProviderFailure(Exception):
         self.retryable = retryable
         self.retry_after_ms = retry_after_ms
         self.usage = usage
+        self.status_code = status_code
+        self.explicit_rejection = explicit_rejection
 
 
 class ProviderAdapter(Protocol):

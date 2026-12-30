@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     environment: str = "development"
     database_url: str = "postgresql+asyncpg://gateway:gateway@localhost:5432/llm_gateway_dev"
     redis_url: str = "redis://localhost:6379/0"
+    redis_socket_connect_timeout_seconds: float = 1.0
+    redis_socket_timeout_seconds: float = 1.0
     operator_elevation_ttl_seconds: int = 300
     body_log_ttl_seconds: int = 86400
     idempotency_replay_timeout_seconds: float = 30.0

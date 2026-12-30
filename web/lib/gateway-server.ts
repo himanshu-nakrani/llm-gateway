@@ -16,14 +16,19 @@ async function gatewayFetch(
 ): Promise<unknown> {
   const baseUrl = process.env.GATEWAY_BASE_URL;
   const adminToken = process.env.GATEWAY_ADMIN_TOKEN;
+  const ownerToken = process.env.GATEWAY_OWNER_TOKEN;
   const token =
     options.credential === "owner"
-      ? process.env.GATEWAY_OWNER_TOKEN ?? adminToken
+      ? ownerToken?.trim()
+        ? ownerToken
+        : undefined
       : adminToken;
 
   if (!baseUrl || !token) {
     throw new ConsoleApiError(
-      "The console server is missing GATEWAY_BASE_URL or its gateway credential.",
+      options.credential === "owner"
+        ? "Request inspection requires GATEWAY_BASE_URL and a nonblank GATEWAY_OWNER_TOKEN."
+        : "The console server is missing GATEWAY_BASE_URL or its gateway credential.",
       { status: 500, code: "console_not_configured" },
     );
   }

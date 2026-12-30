@@ -208,6 +208,8 @@ Most `Settings` fields are read by Pydantic from process environment variables a
 | --- | --- | --- |
 | `DATABASE_URL` | `postgresql+asyncpg://gateway:gateway@localhost:5432/llm_gateway_dev` | Async Postgres connection |
 | `REDIS_URL` | `redis://localhost:6379/0` | Cache, health, and quota connection |
+| `REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS` | `1` | Maximum time to establish a Redis connection |
+| `REDIS_SOCKET_TIMEOUT_SECONDS` | `1` | Maximum time for a Redis socket read or write |
 | `GATEWAY_GENERATE_KEY` | Development-only value in `.env.example` | Generate credential seed; export before seeding rather than relying on `.env` alone |
 | `GATEWAY_ADMIN_KEY` | Different development-only value | Admin credential seed; export before seeding and keep distinct from the generate key |
 | `SIMULATOR_ENABLED` | `true` | Enables the in-process simulator when no HTTP simulator URL is set |
@@ -221,7 +223,7 @@ Most `Settings` fields are read by Pydantic from process environment variables a
 | `IDEMPOTENCY_POLL_INTERVAL_SECONDS` | `0.01` | Delay between terminal-state checks during replay waits |
 | `CANCELLATION_CLEANUP_TIMEOUT_SECONDS` | `5` | Bound for shielded client-disconnect cleanup |
 
-The console uses separate server-only variables: `GATEWAY_BASE_URL`, `GATEWAY_ADMIN_TOKEN`, and optionally `GATEWAY_OWNER_TOKEN`. Never expose them with a `NEXT_PUBLIC_` prefix.
+The console uses separate server-only variables: `GATEWAY_BASE_URL`, `GATEWAY_ADMIN_TOKEN`, and `GATEWAY_OWNER_TOKEN`. The owner token is required and must be nonblank for request inspection; the admin token is not a fallback because admin scope alone cannot inspect without audited elevation. Never expose these values with a `NEXT_PUBLIC_` prefix.
 
 ## HTTP API
 
@@ -235,7 +237,7 @@ The console uses separate server-only variables: `GATEWAY_BASE_URL`, `GATEWAY_AD
 | `GET /v1/ops/aggregates` | `generate` for own tenant; `admin` for cross-tenant queries | Derive request, cache, latency, settled-spend, and held-spend aggregates |
 | `GET /healthz` | Public | Process liveness only; it is not a dependency-readiness check |
 
-Policy writes accept `document`, `base_revision`, `cohort_percent`, and `activate_revision`. Saving without an activation target creates a new revision. Deployment-only activation requires the document to match the existing target revision. Rollback accepts `activate_revision` and optional `base_revision` for optimistic concurrency.
+Policy writes accept `document`, `base_revision`, `base_deployment_version`, `cohort_percent`, and `activate_revision`. Saving a document-only draft needs only the document revision check. Deployment changes and rollback require `base_deployment_version`; stale document or deployment tokens return `409 revision_conflict`. Deployment-only activation requires the document to match the existing target revision, and a cohort target must be newer than the current revision. Responses include the resulting `deployment_version`.
 
 Admin scope alone does **not** bypass tenant isolation for request inspection. Cross-tenant operator access requires both headers:
 
@@ -244,7 +246,7 @@ X-Operator-Elevation: true
 X-Operator-Reason: support-ticket-123
 ```
 
-Each elevation is audited and applies to that single inspection.
+Each elevation is audited and applies to that single inspection. Elevated cross-tenant views never include response bodies, even when the owner tenant enabled debug logging.
 
 ### Errors
 
@@ -277,11 +279,12 @@ Every event payload contains `sequence`. Idempotent stream replays mark the init
 
 ## Operations and failure semantics
 
-The console provides policy editing and field-level revision diffs, deterministic cohort publication, rollback, tenant aggregates, and stored-request inspection. It is an operator tool, not a substitute for deployment-level authentication; place it behind your SSO, reverse proxy, or other operator authentication.
+The console provides policy editing and field-level revision diffs, deterministic cohort publication, rollback, tenant aggregates, and owner-scoped request inspection. Request inspection requires `GATEWAY_OWNER_TOKEN`; the console does not implement audited admin elevation. It is an operator tool, not a substitute for deployment-level authentication; place it behind your SSO, reverse proxy, or other operator authentication.
 
 | Condition | Gateway behavior |
 | --- | --- |
 | Quota store unavailable | Fails closed when `QUOTA_ENABLED=true`; no provider dispatch |
+| Redis call exceeds the remaining deadline | Quota fails closed; cache/health degrade and the deadline prevents dispatch. Finite socket timeouts also bound post-response telemetry and cache writes |
 | Cache unavailable | Degrades to bypass/miss after eligibility; policy and ledger guarantees remain intact |
 | Budget store unavailable | Refuses the request rather than risking an unaccounted completion |
 | Ambiguous provider outcome | Holds the reservation for reconciliation instead of assuming zero cost or retrying blindly |
@@ -294,7 +297,7 @@ Response bodies have separate purposes and columns:
 - `replay_body` preserves the exact output needed for idempotent replay.
 - `response_body` is used only for explicit tenant debug logging and is redacted before storage.
 - Expired bodies are purged before replay or inspection according to `BODY_LOG_TTL_SECONDS`.
-- The inspector reads stored records; it does not recompute routing decisions.
+- The inspector reads stored records; it does not recompute routing decisions. Elevated cross-tenant admin views always omit `output`.
 
 ## Project layout
 
@@ -338,8 +341,10 @@ Coverage includes:
 - Held usage, ambiguous disconnects, and cancellation after reservation or settlement commits.
 - Idempotency races, exact replay, tenant isolation, and cache invalidation.
 - Eligibility before cache, quality/deadline/cost routing, and pre-output retry.
-- Policy publication, deterministic cohorts, optimistic conflicts, and rollback.
-- Tool/JSON Schema validation, sensitivity classification, redaction, and retention.
+- Policy publication, deterministic cohorts, deployment-version races, optimistic conflicts, and rollback.
+- Strict provider usage/SSE validation, probe-owner fencing, and bounded Redis dependencies.
+- Ambiguous reserve/settlement commits, post-output holds, and settlement-conflict usage preservation.
+- Tool/JSON Schema validation, sensitivity classification, redaction, elevated-inspection privacy, and retention.
 - Ordered SSE interruption and a real ASGI 2.3 `http.disconnect` regression with shielded cleanup.
 
 Tests use the deterministic simulator and explicit fault injection; no live-provider credentials are required. Postgres is required for the ledger and HTTP integration tests.
@@ -348,7 +353,7 @@ Tests use the deterministic simulator and explicit fault injection; no live-prov
 
 1. Replace all development credentials with distinct, high-entropy values and protect them with your secret manager.
 2. Disable `SEED_DEMO_DATA` outside local development.
-3. Disable `AUTO_MIGRATE` when using a managed migration process. Apply `migrations/001_initial.sql`, then `migrations/002_separate_replay_bodies.sql`; the second migration records a marker so reruns do not overwrite newer split-body data.
+3. Disable `AUTO_MIGRATE` when using a managed migration process. Apply `migrations/001_initial.sql`, `migrations/002_separate_replay_bodies.sql`, then `migrations/003_policy_deployment_version.sql` in order. The second migration records a marker so reruns do not overwrite newer split-body data; the third adds the policy deployment concurrency version.
 4. Restrict network access to Postgres and Redis, terminate TLS at the public edge, and put the operations console behind operator authentication.
 5. Add separate dependency-readiness checks; `/healthz` only reports process liveness.
 6. Decide calendar budget-reset and overage-approval behavior for your deployment. The seed contains a single `monthly` budget row and is not an invoicing system.

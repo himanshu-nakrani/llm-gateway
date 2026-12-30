@@ -86,6 +86,27 @@ def _resolved_policy(row: RoutePolicy) -> ResolvedPolicy:
     )
 
 
+def _deployment_versions(
+    rows: Collection[RoutePolicy],
+    base_deployment_version: int | None,
+    *,
+    changes_deployment: bool,
+) -> tuple[int, int]:
+    current = max((row.deployment_version for row in rows), default=0)
+    if base_deployment_version is None:
+        if changes_deployment:
+            raise ValueError(
+                "base_deployment_version is required for deployment changes"
+            )
+        return current, current
+    if base_deployment_version != current:
+        raise RevisionConflict(
+            f"base_deployment_version {base_deployment_version} is stale; "
+            f"current is {current}"
+        )
+    return current, current + 1 if changes_deployment else current
+
+
 def _request_load_options() -> tuple[Any, ...]:
     return (
         selectinload(Request.attempts).selectinload(Attempt.reservation),
@@ -260,6 +281,7 @@ class PostgresStore:
         name: str,
         document: PolicyDocument,
         base_revision: int,
+        base_deployment_version: int | None,
         cohort_percent: int | None,
         activate_revision: int | None,
         actor_id: str,
@@ -295,6 +317,15 @@ class PostgresStore:
                     f"base_revision {base_revision} is stale; latest is {latest}"
                 )
 
+            deployment_change = (
+                activate_revision is not None or cohort_percent is not None or not rows
+            )
+            current_deployment_version, next_deployment_version = _deployment_versions(
+                rows,
+                base_deployment_version,
+                changes_deployment=deployment_change,
+            )
+
             if activate_revision is not None:
                 # Activation is a deployment operation on an existing immutable
                 # revision, not a request to rewrite its document.  This is the
@@ -310,6 +341,11 @@ class PostgresStore:
                     if target.is_current:
                         raise ValueError(
                             "save a new revision before publishing a current revision to a cohort"
+                        )
+                    current = next((row for row in rows if row.is_current), None)
+                    if current is not None and target.revision <= current.revision:
+                        raise ValueError(
+                            "cohort revision must be newer than the current revision"
                         )
                     for candidate in rows:
                         if not candidate.is_current:
@@ -327,6 +363,8 @@ class PostgresStore:
                     target.is_current = True
                     target.cohort_percent = 100
                     active_revision = target.revision
+                for candidate in rows:
+                    candidate.deployment_version = next_deployment_version
                 session.add(
                     AuditEvent(
                         actor_id=actor_id,
@@ -335,6 +373,8 @@ class PostgresStore:
                         resource_id=name,
                         payload={
                             "base_revision": base_revision,
+                            "base_deployment_version": base_deployment_version,
+                            "deployment_version": next_deployment_version,
                             "revision": target.revision,
                             "cohort_percent": cohort_percent,
                             "activate_revision": activate_revision,
@@ -353,6 +393,7 @@ class PostgresStore:
                 document=document.model_dump(mode="json"),
                 cohort_percent=0,
                 is_current=False,
+                deployment_version=current_deployment_version,
                 created_by=actor_id,
             )
             session.add(new_row)
@@ -383,6 +424,10 @@ class PostgresStore:
                     (row.revision for row in rows if row.is_current), None
                 )
 
+            if deployment_change:
+                for candidate in (*rows, new_row):
+                    candidate.deployment_version = next_deployment_version
+
             session.add(
                 AuditEvent(
                     tenant_id=None,
@@ -392,6 +437,8 @@ class PostgresStore:
                     resource_id=name,
                     payload={
                         "base_revision": base_revision,
+                        "base_deployment_version": base_deployment_version,
+                        "deployment_version": new_row.deployment_version,
                         "revision": revision,
                         "cohort_percent": cohort_percent,
                         "activate_revision": activate_revision,
@@ -408,6 +455,7 @@ class PostgresStore:
         name: str,
         activate_revision: int,
         base_revision: int | None,
+        base_deployment_version: int | None,
         actor_id: str,
     ) -> RoutePolicy:
         """Restore a revision for new requests without rewriting history."""
@@ -430,6 +478,11 @@ class PostgresStore:
                 current is None or current.revision != base_revision
             ):
                 raise RevisionConflict("policy current revision changed during editing")
+            _current_version, next_deployment_version = _deployment_versions(
+                rows,
+                base_deployment_version,
+                changes_deployment=True,
+            )
             target = await session.get(RoutePolicy, (name, activate_revision))
             if target is None:
                 raise PolicyNotFound(f"policy revision {activate_revision} was not found")
@@ -439,6 +492,8 @@ class PostgresStore:
             await session.flush()
             target.is_current = True
             target.cohort_percent = 100
+            for row in rows:
+                row.deployment_version = next_deployment_version
             session.add(
                 AuditEvent(
                     actor_id=actor_id,
@@ -447,6 +502,8 @@ class PostgresStore:
                     resource_id=name,
                     payload={
                         "base_revision": base_revision,
+                        "base_deployment_version": base_deployment_version,
+                        "deployment_version": next_deployment_version,
                         "activate_revision": activate_revision,
                     },
                 )
@@ -545,6 +602,21 @@ class PostgresStore:
                 .options(*_request_load_options())
             )
 
+    async def get_request_by_correlation_id(
+        self, correlation_id: str, *, tenant_id: str
+    ) -> Request | None:
+        """Find one admission by its unique correlation ID within a tenant."""
+
+        async with self._sessions() as session:
+            return await session.scalar(
+                select(Request)
+                .where(
+                    Request.correlation_id == correlation_id,
+                    Request.tenant_id == tenant_id,
+                )
+                .options(*_request_load_options())
+            )
+
     async def get_request(self, request_id: str, *, tenant_id: str) -> Request | None:
         """Owner-scoped inspection; another tenant receives the same ``None``."""
 
@@ -581,15 +653,17 @@ class PostgresStore:
         response_body_expires_at: datetime | None | object = _UNSET,
         replay_body: str | None | object = _UNSET,
         replay_body_expires_at: datetime | None | object = _UNSET,
+        expected_status: str | None = None,
     ) -> Request | None:
         """Update mutable request state only when the tenant owns the request."""
 
         async with self._sessions.begin() as session:
-            row = await session.scalar(
-                select(Request)
-                .where(Request.id == request_id, Request.tenant_id == tenant_id)
-                .with_for_update()
+            query = select(Request).where(
+                Request.id == request_id, Request.tenant_id == tenant_id
             )
+            if expected_status is not None:
+                query = query.where(Request.status == expected_status)
+            row = await session.scalar(query.with_for_update())
             if row is None:
                 return None
             if status is not None:

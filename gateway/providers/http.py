@@ -34,13 +34,52 @@ def _timeout() -> ProviderFailure:
     )
 
 
-def _parse_usage(value: Any) -> Usage | None:
+def _invalid_response(
+    message: str,
+    *,
+    retryable: bool = False,
+    status_code: int | None = None,
+    explicit_rejection: bool = False,
+) -> ProviderFailure:
+    return ProviderFailure(
+        "invalid_provider_response",
+        message,
+        retryable=retryable,
+        status_code=status_code,
+        explicit_rejection=explicit_rejection,
+    )
+
+
+def _parse_usage(
+    value: Any,
+    *,
+    status_code: int | None = None,
+    explicit_rejection: bool = False,
+) -> Usage | None:
     if value is None:
         return None
-    return Usage(
-        input_tokens=int(value["input_tokens"]),
-        output_tokens=int(value["output_tokens"]),
-    )
+
+    def invalid_usage() -> ProviderFailure:
+        return _invalid_response(
+            "provider returned invalid token usage",
+            status_code=status_code,
+            explicit_rejection=explicit_rejection,
+        )
+
+    if not isinstance(value, Mapping):
+        raise invalid_usage()
+    try:
+        input_tokens = value["input_tokens"]
+        output_tokens = value["output_tokens"]
+    except KeyError:
+        raise invalid_usage() from None
+    counts = (input_tokens, output_tokens)
+    if any(
+        isinstance(count, bool) or not isinstance(count, int) or count < 0
+        for count in counts
+    ):
+        raise invalid_usage()
+    return Usage(input_tokens=input_tokens, output_tokens=output_tokens)
 
 
 def _failure_from_mapping(
@@ -49,19 +88,49 @@ def _failure_from_mapping(
     fallback_code: str = "provider_unavailable",
     fallback_retryable: bool = True,
     retry_after_ms: int | None = None,
+    status_code: int | None = None,
+    explicit_rejection: bool = False,
 ) -> ProviderFailure:
+    def invalid_error() -> ProviderFailure:
+        return _invalid_response(
+            "provider returned an invalid error payload",
+            status_code=status_code,
+            explicit_rejection=explicit_rejection,
+        )
+
+    if not isinstance(payload, Mapping):
+        raise invalid_error()
     error = payload.get("error", payload)
     if not isinstance(error, Mapping):
-        error = {}
+        raise invalid_error()
+    code = error.get("code", fallback_code)
+    message = error.get("message", "provider request failed")
+    retryable = error.get("retryable", fallback_retryable)
+    if (
+        not isinstance(code, str)
+        or not isinstance(message, str)
+        or not isinstance(retryable, bool)
+    ):
+        raise invalid_error()
     raw_retry_after = error.get("retry_after_ms", retry_after_ms)
-    return ProviderFailure(
-        code=str(error.get("code", fallback_code)),
-        message=str(error.get("message", "provider request failed")),
-        retryable=bool(error.get("retryable", fallback_retryable)),
-        retry_after_ms=(
+    try:
+        parsed_retry_after = (
             int(raw_retry_after) if raw_retry_after is not None else None
+        )
+    except (TypeError, ValueError):
+        raise invalid_error() from None
+    return ProviderFailure(
+        code=code,
+        message=message,
+        retryable=retryable,
+        retry_after_ms=parsed_retry_after,
+        usage=_parse_usage(
+            error.get("usage"),
+            status_code=status_code,
+            explicit_rejection=explicit_rejection,
         ),
-        usage=_parse_usage(error.get("usage")),
+        status_code=status_code,
+        explicit_rejection=explicit_rejection,
     )
 
 
@@ -148,6 +217,8 @@ class HTTPProviderAdapter:
             fallback_code=fallback_code,
             fallback_retryable=fallback_retryable,
             retry_after_ms=_retry_after_header(response),
+            status_code=response.status_code,
+            explicit_rejection=400 <= response.status_code < 500,
         )
 
     async def generate(
@@ -252,14 +323,21 @@ class HTTPProviderAdapter:
                     try:
                         payload = json.loads(raw_data)
                     except json.JSONDecodeError:
-                        raise ProviderFailure(
-                            "invalid_provider_response",
+                        raise _invalid_response(
                             "provider returned invalid stream data",
                             retryable=not emitted,
                         ) from None
+                    if not isinstance(payload, Mapping):
+                        raise _invalid_response(
+                            "provider returned an invalid stream payload"
+                        )
 
                     if current_event == "token":
-                        text = str(payload["text"])
+                        text = payload.get("text")
+                        if not isinstance(text, str):
+                            raise _invalid_response(
+                                "provider returned an invalid token event"
+                            )
                         if text:
                             # Only visible output stops the first-token clock.
                             # Empty keepalives must not permit an endless stall.
@@ -267,12 +345,15 @@ class HTTPProviderAdapter:
                             emitted = True
                         yield ProviderChunk(text=text)
                     elif current_event == "done":
+                        finish_reason = payload.get("finish_reason", "stop")
+                        if not isinstance(finish_reason, str):
+                            raise _invalid_response(
+                                "provider returned an invalid done event"
+                            )
                         deadline = None
                         yield ProviderChunk(
                             usage=_parse_usage(payload.get("usage")),
-                            finish_reason=str(
-                                payload.get("finish_reason", "stop")
-                            ),
+                            finish_reason=finish_reason,
                         )
                         return
                     elif current_event in ("error", "interrupted"):

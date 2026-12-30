@@ -96,6 +96,7 @@ class PolicyView(APIModel):
     document: PolicyDocument
     cohort_percent: int
     is_current: bool
+    deployment_version: int
     created_at: datetime | None = None
 
 
@@ -106,6 +107,7 @@ class PolicyListResponse(APIModel):
 class PolicyWriteRequest(APIModel):
     document: PolicyDocument
     base_revision: int = Field(ge=0)
+    base_deployment_version: int | None = Field(default=None, ge=0)
     cohort_percent: int | None = Field(default=None, ge=0, le=100)
     activate_revision: int | None = Field(default=None, ge=1)
 
@@ -115,11 +117,13 @@ class PolicyWriteResponse(APIModel):
     revision: int
     cohort_percent: int
     is_current: bool
+    deployment_version: int
 
 
 class RollbackRequest(APIModel):
     activate_revision: int = Field(ge=1)
     base_revision: int | None = Field(default=None, ge=0)
+    base_deployment_version: int | None = Field(default=None, ge=0)
 
 
 class AggregateView(APIModel):

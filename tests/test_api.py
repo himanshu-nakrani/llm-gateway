@@ -257,6 +257,7 @@ async def test_cache_is_after_eligibility_and_policy_change_invalidates(harness:
             json={
                 "document": document.model_dump(mode="json"),
                 "base_revision": 1,
+                "base_deployment_version": 1,
                 "cohort_percent": 100,
                 "activate_revision": None,
             },
@@ -392,6 +393,7 @@ async def test_policy_cohort_rollback_and_stale_revision(harness: Harness) -> No
             json={
                 "document": document.model_dump(mode="json"),
                 "base_revision": 1,
+                "base_deployment_version": 1,
                 "cohort_percent": 50,
                 "activate_revision": None,
             },
@@ -426,7 +428,11 @@ async def test_policy_cohort_rollback_and_stale_revision(harness: Harness) -> No
         assert stale.status_code == 409
         rolled_back = await client.post(
             "/v1/policies/faq-public/rollback",
-            json={"activate_revision": 1, "base_revision": 1},
+            json={
+                "activate_revision": 1,
+                "base_revision": 1,
+                "base_deployment_version": 2,
+            },
             headers=headers(ADMIN_KEY),
         )
         assert rolled_back.status_code == 200, rolled_back.text
@@ -602,6 +608,7 @@ async def test_console_style_activation_publishes_existing_revision(harness: Har
             json={
                 "document": document.model_dump(mode="json"),
                 "base_revision": 2,
+                "base_deployment_version": 1,
                 "cohort_percent": 25,
                 "activate_revision": 2,
             },
@@ -623,6 +630,7 @@ async def test_console_style_activation_publishes_existing_revision(harness: Har
             json={
                 "document": policy.document.model_dump(mode="json"),
                 "base_revision": 2,
+                "base_deployment_version": 2,
                 "cohort_percent": None,
                 "activate_revision": 2,
             },
@@ -631,7 +639,11 @@ async def test_console_style_activation_publishes_existing_revision(harness: Har
         assert mismatched.status_code == 400
         rolled_back = await client.post(
             "/v1/policies/faq-public/rollback",
-            json={"activate_revision": 1, "base_revision": 1},
+            json={
+                "activate_revision": 1,
+                "base_revision": 1,
+                "base_deployment_version": 2,
+            },
             headers=headers(ADMIN_KEY),
         )
         assert rolled_back.status_code == 200, rolled_back.text

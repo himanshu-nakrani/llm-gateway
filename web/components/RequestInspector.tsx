@@ -36,11 +36,12 @@ export default function RequestInspector() {
       <div className="panel-heading">
         <div>
           <p className="eyebrow">Decision record</p>
-          <h2 id="requests-title">Owner / admin request inspector</h2>
+          <h2 id="requests-title">Owner request inspector</h2>
           <p className="muted">
-            Loads the stored record from <code>GET /v1/requests/{'{id}'}</code>.
-            Ownership, admin scope, and any audited operator elevation are enforced
-            by the gateway; this console does not recompute routing decisions.
+            Loads the stored record from <code>GET /v1/requests/{'{id}'}</code>
+            using a nonblank <code>GATEWAY_OWNER_TOKEN</code> configured on the
+            Next.js server. The gateway enforces ownership; this console does not
+            perform audited admin elevation or recompute routing decisions.
           </p>
         </div>
       </div>

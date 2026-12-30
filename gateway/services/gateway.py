@@ -518,7 +518,12 @@ class GatewayService:
         if self.quota is None:
             return
         try:
-            await self.quota.enforce(state.auth.tenant_id, state.auth.quota_per_minute)
+            async with asyncio.timeout(self._remaining_seconds(state)):
+                await self.quota.enforce(state.auth.tenant_id, state.auth.quota_per_minute)
+        except APIError:
+            raise
+        except TimeoutError as exc:
+            raise APIError(503, "quota_store_unavailable", "quota store is unavailable") from exc
         except Exception as exc:
             code = getattr(exc, "code", "quota_exceeded")
             if code == "quota_exceeded":
@@ -568,7 +573,10 @@ class GatewayService:
                 eligible_endpoint_ids=eligible_ids,
             )
             try:
-                candidate = await self._cache_view(state.auth.tenant_id).get(state.fingerprint)
+                async with asyncio.timeout(self._remaining_seconds(state)):
+                    candidate = await self._cache_view(state.auth.tenant_id).get(
+                        state.fingerprint
+                    )
             except Exception:
                 candidate = None
                 state.cache_status, state.cache_reason = "bypassed", "cache_unavailable"
@@ -585,6 +593,7 @@ class GatewayService:
                 else:
                     state.cache_status, state.cache_reason = "miss", None
 
+        self._remaining_seconds(state)
         await self.store.update_request(
             request_id=state.request_id,
             tenant_id=state.auth.tenant_id,
@@ -609,9 +618,19 @@ class GatewayService:
         await self._append(state, f"cache.{state.cache_status}", {"reason": state.cache_reason})
         for endpoint_id in eligible_ids:
             if self.health is not None:
-                snapshot = await self.health.snapshot(endpoint_id)
-                state.facts[endpoint_id] = merge_endpoint_facts(state.facts[endpoint_id], snapshot)
+                try:
+                    async with asyncio.timeout(self._remaining_seconds(state)):
+                        snapshot = await self.health.snapshot(endpoint_id)
+                except Exception:
+                    # Health is telemetry; retain last-known facts on a bounded
+                    # timeout or store failure rather than adding an eligibility rule.
+                    pass
+                else:
+                    state.facts[endpoint_id] = merge_endpoint_facts(
+                        state.facts[endpoint_id], snapshot
+                    )
             state.eligible_facts[endpoint_id] = state.facts[endpoint_id]
+        self._remaining_seconds(state)
         eligibility = replace(
             state.eligibility,
             eligible=tuple(state.eligible_facts[endpoint_id] for endpoint_id in eligible_ids),
@@ -723,16 +742,20 @@ class GatewayService:
             attempt.outcome_recorded = True
             raise APIError(429, "budget_exceeded", "tenant budget exceeded") from exc
         except BudgetStoreUnavailable as exc:
-            await self.store.record_attempt(
-                attempt_id=attempt.attempt_id,
-                request_id=state.request_id,
-                ordinal=ordinal,
-                endpoint_id=fact.endpoint.id,
-                outcome="budget_store_unavailable",
-                failure_code="budget_store_unavailable",
+            reconciled = await self._reconcile_uncertain_attempt(
+                state, attempt, "budget_store_unavailable"
             )
-            attempt.outcome = "budget_store_unavailable"
-            attempt.outcome_recorded = True
+            if not reconciled:
+                await self.store.record_attempt(
+                    attempt_id=attempt.attempt_id,
+                    request_id=state.request_id,
+                    ordinal=ordinal,
+                    endpoint_id=fact.endpoint.id,
+                    outcome="budget_store_unavailable",
+                    failure_code="budget_store_unavailable",
+                )
+                attempt.outcome = "budget_store_unavailable"
+                attempt.outcome_recorded = True
             raise APIError(503, "budget_store_unavailable", "budget store is unavailable") from exc
         attempt.reservation = reservation
         state.reserved_total += reservation.reserved_usd
@@ -740,10 +763,20 @@ class GatewayService:
         admission = None
 
         if self.health is not None:
+            # Optimistically mark potential ownership before the await. If the
+            # acquire commits but its response is cancelled, cleanup can release
+            # exactly this attempt's probe; non-owners are no-ops in the store.
+            attempt.probe = True
             try:
-                admission = await self.health.acquire(fact.endpoint.id)
+                async with asyncio.timeout(self._remaining_seconds(state)):
+                    admission = await self.health.acquire(
+                        fact.endpoint.id, owner_id=attempt.attempt_id
+                    )
+            except APIError:
+                raise
             except Exception:
                 admission = None
+            self._remaining_seconds(state)
             if admission is not None and not admission.allowed:
                 await self.ledger.void(
                     attempt_id=attempt.attempt_id,
@@ -762,6 +795,7 @@ class GatewayService:
                 attempt.outcome = "endpoint_unavailable"
                 attempt.outcome_recorded = True
                 attempt.health_recorded = True
+                attempt.probe = False
                 return None
         attempt.probe = bool(
             admission is not None and admission.allowed and admission.half_open
@@ -803,6 +837,42 @@ class GatewayService:
         if scope.cancel_called:
             logger.error("cancellation cleanup timed out for request %s", request_id)
 
+    async def _cancel_admission(self, *, auth: AuthContext, correlation_id: str) -> None:
+        """Finalize a newly inserted row if cancellation preceded state return."""
+
+        row = await self.store.get_request_by_correlation_id(
+            correlation_id, tenant_id=auth.tenant_id
+        )
+        if row is None or row.status != "pending":
+            return
+        totals = _usage_totals(row)
+        document = dict(row.decision_document or {})
+        usage = {
+            "input_tokens": totals["input"],
+            "output_tokens": totals["output"],
+            "estimated_reserved_usd": _money(totals["reserved"]),
+            "settled_usd": _money(totals["settled"]),
+        }
+        document["terminal_code"] = "cancelled"
+        document["usage"] = usage
+        updated = await self.store.update_request(
+            request_id=row.id,
+            tenant_id=auth.tenant_id,
+            expected_status="pending",
+            status="failed",
+            failure_code="cancelled",
+            completed_at=utcnow(),
+            decision_document=document,
+        )
+        if updated is None:
+            return
+        await self.store.append_event(
+            request_id=row.id,
+            event_type="request.failed",
+            payload={"status": "failed", "failure_code": "cancelled", "usage": usage},
+            trace_id=row.trace_id or correlation_id,
+        )
+
     async def _cleanup_cancellation(
         self, state: _RequestState, *, visible: bool
     ) -> None:
@@ -810,16 +880,34 @@ class GatewayService:
             operation = self._cancel_attempt(
                 state, state.current_attempt, visible=visible
             )
+        elif not state.finalized and visible:
+            state.terminal_code = "cancelled"
+            operation = self._complete(
+                state,
+                "interrupted",
+                output="".join(state.output_parts),
+                failure_code="cancelled",
+            )
         elif not state.finalized:
             operation = self._ensure_failed(state, "cancelled")
         else:
             return
         await self._run_cleanup(operation, state.request_id)
 
+    async def _cleanup_unadmitted_cancellation(
+        self, *, auth: AuthContext, correlation_id: str
+    ) -> None:
+        await self._run_cleanup(
+            self._cancel_admission(auth=auth, correlation_id=correlation_id),
+            correlation_id,
+        )
+
     async def _release_abandoned_probe(self, attempt: _AttemptContext) -> None:
         if attempt.probe and not attempt.health_recorded and self.health is not None:
             attempt.health_recorded = True
-            await self.health.release_probe(attempt.fact.endpoint.id)
+            await self.health.release_probe(
+                attempt.fact.endpoint.id, owner_id=attempt.attempt_id
+            )
 
     def _refresh_usage(self, state: _RequestState, row: Request) -> None:
         totals = _usage_totals(row)
@@ -827,6 +915,49 @@ class GatewayService:
         state.settled_total = totals["settled"]
         state.input_total = totals["input"]
         state.output_total = totals["output"]
+
+    async def _reconcile_uncertain_attempt(
+        self, state: _RequestState, attempt: _AttemptContext, code: str
+    ) -> bool:
+        """Reload committed ledger state after an ambiguous store failure."""
+
+        row = await self.store.get_request(
+            state.request_id, tenant_id=state.auth.tenant_id
+        )
+        if row is None:
+            return False
+        self._refresh_usage(state, row)
+        persisted = next(
+            (item for item in row.attempts if item.id == attempt.attempt_id), None
+        )
+        if persisted is None or persisted.reservation is None:
+            return False
+        latency_ms = int((time.monotonic() - attempt.started) * 1000)
+        await self.store.record_attempt(
+            attempt_id=attempt.attempt_id,
+            request_id=state.request_id,
+            ordinal=attempt.ordinal,
+            endpoint_id=attempt.fact.endpoint.id,
+            outcome="reconciliation_required",
+            latency_ms=latency_ms,
+            input_tokens=persisted.input_tokens,
+            output_tokens=persisted.output_tokens,
+            cost_usd=persisted.cost_usd,
+            failure_code=code,
+        )
+        attempt.outcome = "reconciliation_required"
+        attempt.outcome_recorded = True
+        await self._append(
+            state,
+            "attempt.reconciliation_required",
+            {
+                "attempt_id": attempt.attempt_id,
+                "endpoint": attempt.fact.endpoint.id,
+                "reason": code,
+                "reservation_state": persisted.reservation.state,
+            },
+        )
+        return True
 
     async def _cancel_attempt(
         self, state: _RequestState, attempt: _AttemptContext, *, visible: bool
@@ -941,6 +1072,18 @@ class GatewayService:
     def _remaining_ms(self, state: _RequestState) -> int:
         return max(0, int((state.deadline - time.monotonic()) * 1000))
 
+    def _remaining_seconds(self, state: _RequestState) -> float:
+        remaining_ms = self._remaining_ms(state)
+        if remaining_ms <= 0:
+            endpoint_id = state.selected.endpoint.id if state.selected else ""
+            raise APIError(
+                503,
+                "no_eligible_endpoint_available",
+                "first-token deadline exceeded during admission",
+                reasons=[{"endpoint": endpoint_id, "reason": "deadline_exceeded"}],
+            )
+        return remaining_ms / 1000
+
     def _retry_allowed(self, state: _RequestState, *, retryable: bool) -> bool:
         return (
             retryable
@@ -1020,7 +1163,13 @@ class GatewayService:
                     input_tokens=usage.input_tokens,
                     output_tokens=usage.output_tokens,
                 )
+            except BudgetStoreUnavailable:
+                await self._reconcile_uncertain_attempt(
+                    state, attempt, "budget_store_unavailable"
+                )
+                raise
             except SettlementConflict as exc:
+                latency_ms = int((time.monotonic() - attempt.started) * 1000)
                 await self.store.record_attempt(
                     attempt_id=attempt.attempt_id,
                     request_id=state.request_id,
@@ -1029,7 +1178,33 @@ class GatewayService:
                     outcome="reconciliation_required",
                     failure_code="charge_exceeds_reservation",
                     ttft_ms=ttft_ms,
-                    latency_ms=int((time.monotonic() - attempt.started) * 1000),
+                    latency_ms=latency_ms,
+                    input_tokens=usage.input_tokens,
+                    output_tokens=usage.output_tokens,
+                    cost_usd=actual,
+                )
+                attempt.outcome = "reconciliation_required"
+                attempt.outcome_recorded = True
+                state.input_total = (
+                    usage.input_tokens
+                    if state.input_total is None
+                    else state.input_total + usage.input_tokens
+                )
+                state.output_total = (
+                    usage.output_tokens
+                    if state.output_total is None
+                    else state.output_total + usage.output_tokens
+                )
+                await self._append(
+                    state,
+                    "attempt.reconciliation_required",
+                    {
+                        "attempt_id": attempt.attempt_id,
+                        "endpoint": attempt.fact.endpoint.id,
+                        "reason": "charge_exceeds_reservation",
+                        "usage": usage,
+                        "reported_cost_usd": actual,
+                    },
                 )
                 raise APIError(
                     503,
@@ -1098,9 +1273,13 @@ class GatewayService:
                 event_type="attempt.failed",
             )
         else:
-            # Explicit provider rejections are known zero-charge outcomes.  A
-            # timeout/disconnect with no usage remains held for reconciliation.
-            if error.code in {"rate_limited", "provider_unavailable"}:
+            # Explicit provider rejections are known zero-charge outcomes only
+            # before visible output. Timeout/disconnect and every post-output
+            # outcome without usage remain held for reconciliation.
+            explicit_rejection = bool(getattr(error, "explicit_rejection", False))
+            if not visible and (
+                explicit_rejection or error.code in {"rate_limited", "provider_unavailable"}
+            ):
                 await self.ledger.void(
                     attempt_id=attempt.attempt_id, reason="provider_rejected_before_output"
                 )
@@ -1130,7 +1309,9 @@ class GatewayService:
                 },
             )
         if self.health is not None:
-            await self.health.record_provider_failure(attempt.fact.endpoint.id, error)
+            await self.health.record_provider_failure(
+                attempt.fact.endpoint.id, error, owner_id=attempt.attempt_id
+            )
         attempt.health_recorded = True
 
     def _usage_dict(self, state: _RequestState) -> dict[str, Any]:
@@ -1280,7 +1461,9 @@ class GatewayService:
                 provider_request_id=result.provider_request_id,
             )
             if self.health is not None:
-                await self.health.record_success(attempt.fact.endpoint.id, ttft)
+                await self.health.record_success(
+                    attempt.fact.endpoint.id, ttft, owner_id=attempt.attempt_id
+                )
             attempt.health_recorded = True
             await self._complete(state, "succeeded", output=result.text)
             if (
@@ -1310,18 +1493,19 @@ class GatewayService:
         trace_id: str,
         admission_started: float | None = None,
     ) -> GenerateResponse:
-        row, state = await self._create_state(
-            auth=auth,
-            payload=payload,
-            idempotency_key=idempotency_key,
-            correlation_id=correlation_id,
-            trace_id=trace_id,
-            admission_started=admission_started,
-        )
-        if row is not None:
-            return self._record_response(row, replay=True)
-        assert state is not None
+        state: _RequestState | None = None
         try:
+            row, state = await self._create_state(
+                auth=auth,
+                payload=payload,
+                idempotency_key=idempotency_key,
+                correlation_id=correlation_id,
+                trace_id=trace_id,
+                admission_started=admission_started,
+            )
+            if row is not None:
+                return self._record_response(row, replay=True)
+            assert state is not None
             await self._prepare(state)
             cached = await self._route(state)
             if cached is not None:
@@ -1336,21 +1520,35 @@ class GatewayService:
             result = await self._dispatch_nonstream(state)
             return self._state_response(state, result.text)
         except asyncio.CancelledError:
-            await self._cleanup_cancellation(state, visible=False)
+            if state is None:
+                await self._cleanup_unadmitted_cancellation(
+                    auth=auth, correlation_id=correlation_id
+                )
+            else:
+                await self._cleanup_cancellation(state, visible=False)
             raise
         except APIError as exc:
-            await self._ensure_failed(state, exc.code)
+            if state is not None:
+                await self._ensure_failed(state, exc.code)
             raise
         except BudgetExceeded as exc:
+            if state is None:
+                raise
             await self._ensure_failed(state, "budget_exceeded")
             raise APIError(429, "budget_exceeded", "tenant budget exceeded") from exc
         except BudgetStoreUnavailable as exc:
+            if state is None:
+                raise
             await self._ensure_failed(state, "budget_store_unavailable")
             raise APIError(503, "budget_store_unavailable", "budget store is unavailable") from exc
         except ProviderFailure as exc:
+            if state is None:
+                raise
             await self._ensure_failed(state, "provider_unavailable")
             raise APIError(503, "provider_unavailable", "provider request failed") from exc
         except Exception as exc:
+            if state is None:
+                raise
             await self._ensure_failed(state, "provider_unavailable")
             raise APIError(503, "provider_unavailable", "provider request failed") from exc
 
@@ -1385,21 +1583,22 @@ class GatewayService:
         trace_id: str,
         admission_started: float | None = None,
     ) -> AsyncIterator[str]:
-        row, state = await self._create_state(
-            auth=auth,
-            payload=payload,
-            idempotency_key=idempotency_key,
-            correlation_id=correlation_id,
-            trace_id=trace_id,
-            admission_started=admission_started,
-        )
-        if row is not None:
-            async for event in self._replay_stream(row):
-                yield event
-            return
-        assert state is not None
+        state: _RequestState | None = None
         visible = False
         try:
+            row, state = await self._create_state(
+                auth=auth,
+                payload=payload,
+                idempotency_key=idempotency_key,
+                correlation_id=correlation_id,
+                trace_id=trace_id,
+                admission_started=admission_started,
+            )
+            if row is not None:
+                async for event in self._replay_stream(row):
+                    yield event
+                return
+            assert state is not None
             await self._prepare(state)
             cached = await self._route(state)
             if cached is not None:
@@ -1473,7 +1672,11 @@ class GatewayService:
                         ttft_ms=ttft_ms,
                     )
                     if self.health is not None:
-                        await self.health.record_success(attempt.fact.endpoint.id, ttft_ms)
+                        await self.health.record_success(
+                            attempt.fact.endpoint.id,
+                            ttft_ms,
+                            owner_id=attempt.attempt_id,
+                        )
                     attempt.health_recorded = True
                     output = "".join(state.output_parts)
                     await self._complete(state, "succeeded", output=output)
@@ -1533,16 +1736,31 @@ class GatewayService:
                             state,
                             "error",
                             {
-                                "error": {"code": "provider_unavailable", "message": "provider request failed"},
+                                "error": {"code": error.code, "message": "provider request failed"},
                                 "usage": state.decision["usage"],
                                 "correlation_id": state.correlation_id,
                             },
                         )
                     return
+        except GeneratorExit:
+            if state is None:
+                await self._cleanup_unadmitted_cancellation(
+                    auth=auth, correlation_id=correlation_id
+                )
+            else:
+                await self._cleanup_cancellation(state, visible=visible)
+            raise
         except asyncio.CancelledError:
-            await self._cleanup_cancellation(state, visible=visible)
+            if state is None:
+                await self._cleanup_unadmitted_cancellation(
+                    auth=auth, correlation_id=correlation_id
+                )
+            else:
+                await self._cleanup_cancellation(state, visible=visible)
             raise
         except APIError as exc:
+            if state is None:
+                raise
             terminal = await self._complete_stream_error(
                 state, visible=visible, code=exc.code
             )
@@ -1556,6 +1774,8 @@ class GatewayService:
                 },
             )
         except BudgetExceeded:
+            if state is None:
+                raise
             terminal = await self._complete_stream_error(
                 state, visible=visible, code="budget_exceeded"
             )
@@ -1569,6 +1789,8 @@ class GatewayService:
                 },
             )
         except BudgetStoreUnavailable:
+            if state is None:
+                raise
             terminal = await self._complete_stream_error(
                 state, visible=visible, code="budget_store_unavailable"
             )
@@ -1582,6 +1804,8 @@ class GatewayService:
                 },
             )
         except Exception:
+            if state is None:
+                raise
             terminal = await self._complete_stream_error(
                 state, visible=visible, code="provider_unavailable"
             )
@@ -1690,8 +1914,8 @@ class GatewayService:
             settled_usd=_money(totals["settled"]),
         )
 
-    def _request_view(self, row: Request) -> RequestView:
-        response = self._record_response(row)
+    def _request_view(self, row: Request, *, include_output: bool = True) -> RequestView:
+        response = self._record_response(row, replay=False)
         attempts = [
             AttemptView(
                 ordinal=attempt.ordinal,
@@ -1720,7 +1944,7 @@ class GatewayService:
             cache=response.cache,
             attempts=attempts,
             usage=response.usage,
-            output=self._stored_body(row),
+            output=self._stored_body(row) if include_output else None,
             correlation_id=row.correlation_id,
             trace_id=row.trace_id or row.correlation_id,
             created_at=row.created_at,
@@ -1759,7 +1983,7 @@ class GatewayService:
             row = await self.store.get_request(request_id, tenant_id=auth.tenant_id)
             if row is None or "generate" not in auth.scopes:
                 raise APIError(404, "not_found", "request not found")
-        return self._request_view(row)
+        return self._request_view(row, include_output=operator_reason is None)
 
     async def list_policies(self, *, auth: AuthContext) -> PolicyListResponse:
         auth.require("admin")
@@ -1772,6 +1996,7 @@ class GatewayService:
                     document=PolicyDocument.model_validate(row.document),
                     cohort_percent=row.cohort_percent,
                     is_current=row.is_current,
+                    deployment_version=row.deployment_version,
                     created_at=row.created_at,
                 )
                 for row in rows
@@ -1787,6 +2012,7 @@ class GatewayService:
                 name=name,
                 document=payload.document,
                 base_revision=payload.base_revision,
+                base_deployment_version=payload.base_deployment_version,
                 cohort_percent=payload.cohort_percent,
                 activate_revision=payload.activate_revision,
                 actor_id=auth.key_id,
@@ -1802,6 +2028,7 @@ class GatewayService:
             revision=row.revision,
             cohort_percent=row.cohort_percent,
             is_current=row.is_current,
+            deployment_version=row.deployment_version,
         )
 
     async def rollback_policy(
@@ -1813,17 +2040,21 @@ class GatewayService:
                 name=name,
                 activate_revision=payload.activate_revision,
                 base_revision=payload.base_revision,
+                base_deployment_version=payload.base_deployment_version,
                 actor_id=auth.key_id,
             )
         except RevisionConflict as exc:
             raise APIError(409, "revision_conflict", str(exc)) from exc
         except PolicyNotFound as exc:
             raise APIError(404, "not_found", str(exc)) from exc
+        except ValueError as exc:
+            raise APIError(400, "invalid_request", str(exc)) from exc
         return PolicyWriteResponse(
             name=name,
             revision=row.revision,
             cohort_percent=row.cohort_percent,
             is_current=row.is_current,
+            deployment_version=row.deployment_version,
         )
 
     async def aggregates(

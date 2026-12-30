@@ -184,6 +184,11 @@ export default function PolicyEditor({
   const [draft, setDraft] = useState<Draft>(() => toDraft(revision.document));
   const [cohortPercent, setCohortPercent] = useState(String(revision.cohort_percent));
   const earlierRevisions = revisions.filter((item) => item.revision < revision.revision);
+  const latestRevision = revisions.reduce(
+    (latest, item) => Math.max(latest, item.revision),
+    revision.revision,
+  );
+  const deploymentVersion = revisions[0]?.deployment_version ?? revision.deployment_version;
   const [rollbackTarget, setRollbackTarget] = useState(() =>
     String(earlierRevisions[0]?.revision ?? ""),
   );
@@ -238,6 +243,7 @@ export default function PolicyEditor({
       consoleApi.updatePolicy(name, {
         document,
         base_revision: revision.revision,
+        base_deployment_version: deploymentVersion,
         cohort_percent: null,
         activate_revision: null,
       }),
@@ -262,7 +268,8 @@ export default function PolicyEditor({
     await completeMutation("publish", () =>
       consoleApi.updatePolicy(name, {
         document: revision.document,
-        base_revision: revision.revision,
+        base_revision: latestRevision,
+        base_deployment_version: deploymentVersion,
         cohort_percent: cohort,
         activate_revision: revision.revision,
       }),
@@ -283,6 +290,7 @@ export default function PolicyEditor({
       consoleApi.rollbackPolicy(name, {
         activate_revision: activateRevision,
         base_revision: currentRevision,
+        base_deployment_version: deploymentVersion,
       }),
     );
   }
@@ -293,11 +301,13 @@ export default function PolicyEditor({
         <div>
           <h3 id="editor-title">Full policy editor</h3>
           <p className="muted">
-            Editing stored r{revision.revision}. The read-only base revision protects
-            against silently overwriting a newer edit.
+            Editing stored r{revision.revision}. Document and deployment versions protect
+            against silently overwriting a newer edit or activation.
           </p>
         </div>
-        <span className="badge">base_revision {revision.revision}</span>
+        <span className="badge">
+          base r{revision.revision} · deployment v{deploymentVersion}
+        </span>
       </div>
 
       {error ? <div className="alert error" role="alert">{error}</div> : null}
@@ -588,7 +598,7 @@ export default function PolicyEditor({
             {busy === "save" ? "Saving…" : "Save as new revision"}
           </button>
           <span className="muted small">
-            Submits document + base_revision with cohort and activation set to null.
+            Submits document + base_revision + base_deployment_version; cohort and activation stay null.
           </span>
         </div>
       </form>

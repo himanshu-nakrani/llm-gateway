@@ -37,19 +37,31 @@ class TrackingHealth:
     async def snapshot(self, endpoint_id: str) -> HealthSnapshot:
         return HealthSnapshot(endpoint_id=endpoint_id, rolling_ttft_ms=1)
 
-    async def acquire(self, endpoint_id: str) -> HealthDecision:
+    async def acquire(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> HealthDecision:
         return HealthDecision(endpoint_id=endpoint_id, allowed=True, half_open=True)
 
-    async def release_probe(self, endpoint_id: str) -> None:
+    async def release_probe(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> None:
         # Include a checkpoint: repeated AnyIO cancellation must not interrupt
         # the shielded probe-release critical section.
         await asyncio.sleep(0)
         self.released.set()
 
-    async def record_success(self, endpoint_id: str, ttft_ms: float | None = None) -> None:
+    async def record_success(
+        self,
+        endpoint_id: str,
+        ttft_ms: float | None = None,
+        *,
+        owner_id: str | None = None,
+    ) -> None:
         return None
 
-    async def record_provider_failure(self, endpoint_id: str, failure: Any) -> None:
+    async def record_provider_failure(
+        self, endpoint_id: str, failure: Any, *, owner_id: str | None = None
+    ) -> None:
         return None
 
 

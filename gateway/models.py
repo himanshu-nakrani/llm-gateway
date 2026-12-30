@@ -152,6 +152,10 @@ class RoutePolicy(TimestampMixin, Base):
     is_current: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    # Shared by every revision of a policy; incremented by deployment writes.
+    deployment_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
     created_by: Mapped[str] = mapped_column(String(128), nullable=False)
 
     requests: Mapped[list[Request]] = relationship(back_populates="policy")

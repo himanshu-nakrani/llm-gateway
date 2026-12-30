@@ -331,7 +331,13 @@ class _BaseHealthStore:
     ) -> HealthSnapshot:
         raise NotImplementedError
 
-    async def _acquire(self, endpoint_id: str, now: float) -> HealthDecision:
+    async def _acquire(
+        self,
+        endpoint_id: str,
+        now: float,
+        *,
+        owner_id: str | None = None,
+    ) -> HealthDecision:
         raise NotImplementedError
 
     async def _record(
@@ -341,6 +347,8 @@ class _BaseHealthStore:
         event: str | None,
         now: float,
         retry_after_seconds: float,
+        *,
+        owner_id: str | None = None,
     ) -> None:
         raise NotImplementedError
 
@@ -361,16 +369,19 @@ class _BaseHealthStore:
 
         return (await self.snapshot(endpoint_id)).as_facts()
 
-    async def acquire(self, endpoint_id: str) -> HealthDecision:
+    async def acquire(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> HealthDecision:
         """Atomically admit a request or the single half-open recovery probe.
 
         Redis errors return an allowed, ``degraded`` decision.  This fails open
         only for health telemetry; it does not bypass domain eligibility.
+        An ``owner_id`` is claimed only when this call acquires the probe.
         """
 
         self._keys(endpoint_id)
         try:
-            return await self._acquire(endpoint_id, self._now())
+            return await self._acquire(endpoint_id, self._now(), owner_id=owner_id)
         except Exception:
             return HealthDecision(endpoint_id=endpoint_id, allowed=True, degraded=True)
 
@@ -381,9 +392,13 @@ class _BaseHealthStore:
         return (await self.acquire(endpoint_id)).allowed
 
     async def record_success(
-        self, endpoint_id: str, ttft_ms: float | None = None
+        self,
+        endpoint_id: str,
+        ttft_ms: float | None = None,
+        *,
+        owner_id: str | None = None,
     ) -> HealthSnapshot:
-        """Record a successful outcome; success closes any open/half-open breaker."""
+        """Record success; only the active probe's owner may finish that probe."""
 
         self._keys(endpoint_id)
         validated_ttft = _validate_ttft(ttft_ms)
@@ -395,6 +410,7 @@ class _BaseHealthStore:
                 _event("success", now, validated_ttft),
                 now,
                 0.0,
+                owner_id=owner_id,
             )
         except Exception:
             return _degraded_snapshot(endpoint_id)
@@ -409,8 +425,11 @@ class _BaseHealthStore:
         retry_after_ms: int | None = None,
         ttft_ms: float | None = None,
         error_kind: str | None = None,
+        owner_id: str | None = None,
     ) -> HealthSnapshot:
         """Record a provider outcome and apply the consecutive-failure breaker.
+
+        A different owner's outcome cannot mutate an active half-open probe.
 
         429, 5xx, timeouts, and explicitly retryable failures are transient.
         Request-caused 4xx outcomes are neutral for error-rate purposes and
@@ -430,13 +449,18 @@ class _BaseHealthStore:
                 _event(kind, now, validated_ttft) if transient else None,
                 now,
                 retry_after_seconds if transient else 0.0,
+                owner_id=owner_id,
             )
         except Exception:
             return _degraded_snapshot(endpoint_id)
         return await self.snapshot(endpoint_id)
 
     async def record_client_error(
-        self, endpoint_id: str, status_code: int = 400
+        self,
+        endpoint_id: str,
+        status_code: int = 400,
+        *,
+        owner_id: str | None = None,
     ) -> HealthSnapshot:
         if not 400 <= status_code < 500 or status_code == 429:
             raise ValueError("record_client_error requires a non-429 4xx status")
@@ -445,20 +469,30 @@ class _BaseHealthStore:
             status_code,
             retryable=False,
             error_kind="client_error",
+            owner_id=owner_id,
         )
 
     async def record_timeout(
-        self, endpoint_id: str, *, ttft_ms: float | None = None
+        self,
+        endpoint_id: str,
+        *,
+        ttft_ms: float | None = None,
+        owner_id: str | None = None,
     ) -> HealthSnapshot:
         return await self.record_failure(
             endpoint_id,
             retryable=True,
             error_kind="timeout",
             ttft_ms=ttft_ms,
+            owner_id=owner_id,
         )
 
     async def record_provider_failure(
-        self, endpoint_id: str, failure: Any
+        self,
+        endpoint_id: str,
+        failure: Any,
+        *,
+        owner_id: str | None = None,
     ) -> HealthSnapshot:
         """Record a ``ProviderFailure``-shaped object without adapter retries."""
 
@@ -491,24 +525,30 @@ class _BaseHealthStore:
             retryable=getattr(failure, "retryable", None),
             retry_after_ms=getattr(failure, "retry_after_ms", None),
             error_kind=error_kind,
+            owner_id=owner_id,
         )
 
-    async def release_probe(self, endpoint_id: str) -> None:
-        """Release an abandoned half-open probe without recording a health outcome.
+    async def release_probe(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> None:
+        """Release an abandoned probe if ``owner_id`` matches its owner.
 
         This is for cancellation before dispatch.  Normal completion should use
         record_success/record_failure so the breaker transition is recorded.
+        A missing owner retains the legacy unowned-probe behavior.
         """
 
         self._keys(endpoint_id)
         try:
-            await self._release_probe(endpoint_id)
+            await self._release_probe(endpoint_id, owner_id=owner_id)
         except Exception:
             # Health cleanup is best-effort for the same degradation reason as
             # reads; no eligibility or ledger state is touched.
             return None
 
-    async def _release_probe(self, endpoint_id: str) -> None:
+    async def _release_probe(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> None:
         raise NotImplementedError
 
 
@@ -516,6 +556,7 @@ class _BaseHealthStore:
 # and the probe transition happen in one Redis atomic operation.
 _ACQUIRE_SCRIPT = r"""
 local now = tonumber(ARGV[1])
+local owner = ARGV[2] or ''
 local open_until = tonumber(redis.call('HGET', KEYS[1], 'open_until') or '0')
 local cooldown_until = tonumber(redis.call('HGET', KEYS[1], 'cooldown_until') or '0')
 local half_open = tonumber(redis.call('HGET', KEYS[1], 'half_open') or '0')
@@ -528,7 +569,8 @@ if half_open == 1 then
   if probe == 1 then
     return {0, 0, 1, 1}
   end
-  redis.call('HSET', KEYS[1], 'probe', 1, 'probe_started_at', now)
+  redis.call('HSET', KEYS[1],
+    'probe', 1, 'probe_started_at', now, 'probe_owner', owner)
   return {1, 0, 1, 0}
 end
 
@@ -542,7 +584,7 @@ if open_until > 0 then
   end
   redis.call('HSET', KEYS[1],
     'half_open', 1, 'probe', 1, 'probe_started_at', now,
-    'open_until', 0, 'cooldown_until', 0)
+    'probe_owner', owner, 'open_until', 0, 'cooldown_until', 0)
   return {1, 0, 1, 0}
 end
 
@@ -565,21 +607,33 @@ local open_seconds = tonumber(ARGV[4])
 local kind = ARGV[5]
 local event = ARGV[6]
 local retry_after = tonumber(ARGV[7]) or 0
+local owner = ARGV[8] or ''
 local consecutive = tonumber(redis.call('HGET', KEYS[1], 'consecutive') or '0')
 local half_open = tonumber(redis.call('HGET', KEYS[1], 'half_open') or '0')
 local cooldown_until = tonumber(redis.call('HGET', KEYS[1], 'cooldown_until') or '0')
+local probe = tonumber(redis.call('HGET', KEYS[1], 'probe') or '0')
+local probe_owner = redis.call('HGET', KEYS[1], 'probe_owner') or ''
+local ttl = math.ceil(window + open_seconds + retry_after + 1)
 
 if kind ~= 'client' and event ~= '' then
   redis.call('ZADD', KEYS[2], now, event)
   redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now - window)
 end
 
+-- A stale ordinary outcome may contribute rolling telemetry, but cannot
+-- change consecutive failures, cooldowns, or another owner's active probe.
+if half_open == 1 and probe == 1 and probe_owner ~= owner then
+  redis.call('EXPIRE', KEYS[2], ttl)
+  return {consecutive}
+end
+
 if kind == 'success' then
   redis.call('HSET', KEYS[1],
     'consecutive', 0, 'open_until', 0, 'cooldown_until', 0,
-    'half_open', 0, 'probe', 0, 'probe_started_at', 0)
+    'half_open', 0, 'probe', 0, 'probe_started_at', 0, 'probe_owner', '')
 elseif kind == 'client' then
-  redis.call('HSET', KEYS[1], 'consecutive', 0, 'probe', 0, 'probe_started_at', 0)
+  redis.call('HSET', KEYS[1],
+    'consecutive', 0, 'probe', 0, 'probe_started_at', 0, 'probe_owner', '')
   if half_open == 1 then
     redis.call('HSET', KEYS[1], 'half_open', 0, 'open_until', 0, 'cooldown_until', 0)
   end
@@ -596,23 +650,28 @@ else
     redis.call('HSET', KEYS[1],
       'consecutive', consecutive, 'open_until', now + duration,
       'cooldown_until', cooldown_until,
-      'half_open', 0, 'probe', 0, 'probe_started_at', 0)
+      'half_open', 0, 'probe', 0, 'probe_started_at', 0, 'probe_owner', '')
   else
     redis.call('HSET', KEYS[1],
       'consecutive', consecutive, 'cooldown_until', cooldown_until,
-      'probe', 0, 'probe_started_at', 0)
+      'probe', 0, 'probe_started_at', 0, 'probe_owner', '')
   end
 end
 
-local ttl = math.ceil(window + open_seconds + retry_after + 1)
 redis.call('EXPIRE', KEYS[1], ttl)
 redis.call('EXPIRE', KEYS[2], ttl)
 return {consecutive}
 """
 
 _RELEASE_PROBE_SCRIPT = r"""
-if tonumber(redis.call('HGET', KEYS[1], 'half_open') or '0') == 1 then
-  redis.call('HSET', KEYS[1], 'probe', 0, 'probe_started_at', 0)
+local owner = ARGV[1] or ''
+if tonumber(redis.call('HGET', KEYS[1], 'half_open') or '0') == 1
+    and tonumber(redis.call('HGET', KEYS[1], 'probe') or '0') == 1 then
+  local probe_owner = redis.call('HGET', KEYS[1], 'probe_owner') or ''
+  if probe_owner == owner then
+    redis.call('HSET', KEYS[1],
+      'probe', 0, 'probe_started_at', 0, 'probe_owner', '')
+  end
 end
 return {1}
 """
@@ -661,9 +720,17 @@ class RedisHealthStore(_BaseHealthStore):
             window_seconds=self.window_seconds,
         )
 
-    async def _acquire(self, endpoint_id: str, now: float) -> HealthDecision:
+    async def _acquire(
+        self,
+        endpoint_id: str,
+        now: float,
+        *,
+        owner_id: str | None = None,
+    ) -> HealthDecision:
         state_key, _ = self._keys(endpoint_id)
-        result = await self.redis.eval(_ACQUIRE_SCRIPT, 1, state_key, now)
+        result = await self.redis.eval(
+            _ACQUIRE_SCRIPT, 1, state_key, now, owner_id or ""
+        )
         allowed = bool(_integer(result[0]))
         retry_after_ms = _integer(result[1]) or None
         return HealthDecision(
@@ -681,6 +748,8 @@ class RedisHealthStore(_BaseHealthStore):
         event: str | None,
         now: float,
         retry_after_seconds: float,
+        *,
+        owner_id: str | None = None,
     ) -> None:
         state_key, events_key = self._keys(endpoint_id)
         await self.redis.eval(
@@ -695,11 +764,16 @@ class RedisHealthStore(_BaseHealthStore):
             kind,
             event or "",
             retry_after_seconds,
+            owner_id or "",
         )
 
-    async def _release_probe(self, endpoint_id: str) -> None:
+    async def _release_probe(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> None:
         state_key, _ = self._keys(endpoint_id)
-        await self.redis.eval(_RELEASE_PROBE_SCRIPT, 1, state_key)
+        await self.redis.eval(
+            _RELEASE_PROBE_SCRIPT, 1, state_key, owner_id or ""
+        )
 
 
 @dataclass
@@ -710,6 +784,7 @@ class _MemoryState:
     half_open: bool = False
     probe: bool = False
     probe_started_at: float = 0.0
+    probe_owner: str = ""
     events: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -764,7 +839,13 @@ class InMemoryHealthStore(_BaseHealthStore):
                 window_seconds=self.window_seconds,
             )
 
-    async def _acquire(self, endpoint_id: str, now: float) -> HealthDecision:
+    async def _acquire(
+        self,
+        endpoint_id: str,
+        now: float,
+        *,
+        owner_id: str | None = None,
+    ) -> HealthDecision:
         async with self._lock:
             state = self._state(endpoint_id)
             if state.half_open:
@@ -780,6 +861,7 @@ class InMemoryHealthStore(_BaseHealthStore):
                     return HealthDecision(endpoint_id, False, half_open=True, probe_in_flight=True)
                 state.probe = True
                 state.probe_started_at = now
+                state.probe_owner = owner_id or ""
                 return HealthDecision(endpoint_id, True, half_open=True)
 
             if state.open_until > 0:
@@ -793,6 +875,7 @@ class InMemoryHealthStore(_BaseHealthStore):
                 state.half_open = True
                 state.probe = True
                 state.probe_started_at = now
+                state.probe_owner = owner_id or ""
                 state.open_until = 0.0
                 state.cooldown_until = 0.0
                 return HealthDecision(endpoint_id, True, half_open=True)
@@ -813,6 +896,8 @@ class InMemoryHealthStore(_BaseHealthStore):
         event: str | None,
         now: float,
         retry_after_seconds: float,
+        *,
+        owner_id: str | None = None,
     ) -> None:
         async with self._lock:
             state = self._state(endpoint_id)
@@ -822,6 +907,9 @@ class InMemoryHealthStore(_BaseHealthStore):
                 state.events.append(parsed)
             self._prune(state, now)
 
+            if state.half_open and state.probe and state.probe_owner != (owner_id or ""):
+                return
+
             if kind == "success":
                 state.consecutive = 0
                 state.open_until = 0.0
@@ -829,10 +917,12 @@ class InMemoryHealthStore(_BaseHealthStore):
                 state.half_open = False
                 state.probe = False
                 state.probe_started_at = 0.0
+                state.probe_owner = ""
             elif kind == "client":
                 state.consecutive = 0
                 state.probe = False
                 state.probe_started_at = 0.0
+                state.probe_owner = ""
                 if state.half_open:
                     state.half_open = False
                     state.open_until = 0.0
@@ -850,16 +940,25 @@ class InMemoryHealthStore(_BaseHealthStore):
                     state.half_open = False
                     state.probe = False
                     state.probe_started_at = 0.0
+                    state.probe_owner = ""
                 else:
                     state.probe = False
                     state.probe_started_at = 0.0
+                    state.probe_owner = ""
 
-    async def _release_probe(self, endpoint_id: str) -> None:
+    async def _release_probe(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> None:
         async with self._lock:
             state = self._state(endpoint_id)
-            if state.half_open:
+            if (
+                state.half_open
+                and state.probe
+                and state.probe_owner == (owner_id or "")
+            ):
                 state.probe = False
                 state.probe_started_at = 0.0
+                state.probe_owner = ""
 
 
 # Short aliases are convenient for callers that think of this component as a

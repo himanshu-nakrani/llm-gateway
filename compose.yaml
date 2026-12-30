@@ -36,6 +36,8 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://gateway:gateway@postgres:5432/llm_gateway
       REDIS_URL: redis://redis:6379/0
+      REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS: ${REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS:-1}
+      REDIS_SOCKET_TIMEOUT_SECONDS: ${REDIS_SOCKET_TIMEOUT_SECONDS:-1}
       GATEWAY_GENERATE_KEY: ${GATEWAY_GENERATE_KEY:-dev-generate-key-0123456789abcdef0123456789abcdef}
       GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:-dev-admin-key-0123456789abcdef0123456789abcdef}
       SIMULATOR_BASE_URL: http://simulator:8001

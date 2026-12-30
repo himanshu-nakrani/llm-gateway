@@ -222,6 +222,110 @@ async def test_breaker_threshold_open_half_open_and_success_close() -> None:
     assert await health.allow_request(endpoint)
 
 
+async def test_owned_probe_rejects_stale_outcomes_and_release() -> None:
+    clock = FakeClock()
+    health = InMemoryHealthStore(clock=clock, open_seconds=30)
+    endpoint = "endpoint-a"
+
+    ordinary = await health.acquire(endpoint, owner_id="attempt-a")
+    assert ordinary.allowed and not ordinary.half_open
+    for _ in range(5):
+        await health.record_failure(endpoint, status_code=503, owner_id="attempt-a")
+    clock.advance(30)
+
+    probe_b = await health.acquire(endpoint, owner_id="attempt-b")
+    assert probe_b.allowed and probe_b.half_open
+    before = await health.snapshot(endpoint)
+
+    stale_success = await health.record_success(endpoint, 10, owner_id="attempt-a")
+    assert stale_success.probe_in_flight
+    assert stale_success.half_open
+    assert (
+        stale_success.consecutive_transient_failures
+        == before.consecutive_transient_failures
+    )
+
+    stale_failure = await health.record_failure(
+        endpoint, status_code=503, retry_after_ms=60_000, owner_id="attempt-a"
+    )
+    assert stale_failure.circuit_open
+    assert stale_failure.probe_in_flight and stale_failure.half_open
+    assert stale_failure.retry_after_ms == before.retry_after_ms
+    assert (
+        stale_failure.consecutive_transient_failures
+        == before.consecutive_transient_failures
+    )
+
+    stale_client = await health.record_client_error(endpoint, 409, owner_id="attempt-a")
+    assert stale_client.probe_in_flight and stale_client.half_open
+    stale_legacy = await health.record_failure(endpoint, status_code=500)
+    assert stale_legacy.probe_in_flight and stale_legacy.half_open
+    stale_timeout = await health.record_timeout(endpoint, owner_id="attempt-a")
+    assert stale_timeout.probe_in_flight and stale_timeout.half_open
+
+    await health.release_probe(endpoint, owner_id="attempt-a")
+    assert (await health.snapshot(endpoint)).probe_in_flight
+    assert not (await health.acquire(endpoint, owner_id="attempt-c")).allowed
+
+    closed = await health.record_success(endpoint, 20, owner_id="attempt-b")
+    assert not closed.probe_in_flight
+    assert not closed.half_open
+    assert not closed.breaker_open
+    assert await health.acquire(endpoint, owner_id="attempt-c")
+
+
+async def test_matching_owner_release_fences_previous_attempt() -> None:
+    clock = FakeClock()
+    health = InMemoryHealthStore(clock=clock, open_seconds=30)
+    endpoint = "endpoint-a"
+    for _ in range(5):
+        await health.record_failure(endpoint, status_code=500)
+    clock.advance(30)
+
+    assert (await health.acquire(endpoint, owner_id="attempt-b")).allowed
+    await health.release_probe(endpoint, owner_id="attempt-b")
+    released = await health.snapshot(endpoint)
+    assert released.half_open and not released.probe_in_flight
+
+    assert (await health.acquire(endpoint, owner_id="attempt-c")).allowed
+    before = await health.snapshot(endpoint)
+    stale = await health.record_failure(
+        endpoint, status_code=503, retry_after_ms=60_000, owner_id="attempt-b"
+    )
+    assert stale.probe_in_flight and stale.half_open
+    assert stale.retry_after_ms == before.retry_after_ms
+    assert stale.consecutive_transient_failures == before.consecutive_transient_failures
+
+    await health.release_probe(endpoint, owner_id="attempt-c")
+    assert (await health.acquire(endpoint, owner_id="attempt-d")).allowed
+
+
+async def test_matching_owned_probe_failure_and_legacy_outcomes() -> None:
+    clock = FakeClock()
+    health = InMemoryHealthStore(clock=clock, open_seconds=30)
+    endpoint = "endpoint-a"
+    for _ in range(5):
+        await health.record_failure(endpoint, status_code=500)
+    clock.advance(30)
+
+    assert (await health.acquire(endpoint, owner_id="attempt-b")).allowed
+    reopened = await health.record_provider_failure(
+        endpoint,
+        RuntimeError("provider failed"),
+        owner_id="attempt-b",
+    )
+    assert reopened.circuit_open and reopened.breaker_open
+    assert not reopened.probe_in_flight
+
+    clock.advance(30)
+    assert (await health.acquire(endpoint)).allowed
+    await health.release_probe(endpoint)
+    assert (await health.acquire(endpoint)).allowed
+    legacy_closed = await health.record_success(endpoint)
+    assert not legacy_closed.breaker_open
+    assert not legacy_closed.probe_in_flight
+
+
 async def test_half_open_failure_reopens_breaker() -> None:
     clock = FakeClock()
     health = InMemoryHealthStore(clock=clock, open_seconds=30)

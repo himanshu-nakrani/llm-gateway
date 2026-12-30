@@ -104,9 +104,10 @@ export default function Console({
 
       <footer className="site-footer">
         <div className="container">
-          Gateway credentials stay on the Next.js server. Deploy this console behind
-          operator authentication; the gateway remains authoritative for tenant and
-          admin authorization.
+          Gateway credentials stay on the Next.js server. Policies and aggregates use
+          the admin token; request inspection requires a separate nonblank owner token.
+          Deploy this console behind operator authentication; the gateway remains
+          authoritative for authorization.
         </div>
       </footer>
     </>

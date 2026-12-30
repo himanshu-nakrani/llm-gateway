@@ -31,6 +31,7 @@ export interface PolicyRevision {
   document: PolicyDocument;
   cohort_percent: number;
   is_current: boolean;
+  deployment_version: number;
   created_at?: string;
   created_by?: string;
 }
@@ -43,6 +44,7 @@ export interface Policy {
 export interface PolicyUpdate {
   document: PolicyDocument;
   base_revision: number;
+  base_deployment_version: number;
   cohort_percent: number | null;
   activate_revision: number | null;
 }
@@ -50,6 +52,7 @@ export interface PolicyUpdate {
 export interface PolicyRollback {
   activate_revision: number;
   base_revision: number | null;
+  base_deployment_version: number;
 }
 
 export interface AggregateRow {

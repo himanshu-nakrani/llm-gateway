@@ -137,6 +137,7 @@ function normalizeRevision(
     ),
     cohort_percent: numberOr(item.cohort_percent, 100),
     is_current: booleanOr(first(item, ["is_current", "current"]), false),
+    deployment_version: numberOr(item.deployment_version, 1),
     created_at: optionalString(item.created_at),
     created_by: optionalString(item.created_by),
   };

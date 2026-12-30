@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import time
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -260,6 +262,9 @@ class Clock:
     def __call__(self) -> float:
         return self.now
 
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
 
 @pytest.mark.asyncio
 async def test_cancelled_half_open_stream_releases_probe_and_holds_charge() -> None:
@@ -417,13 +422,23 @@ class StaticHealth:
     async def snapshot(self, endpoint_id: str) -> HealthSnapshot:
         return HealthSnapshot(endpoint_id=endpoint_id, rolling_ttft_ms=self.ttfts[endpoint_id])
 
-    async def acquire(self, endpoint_id: str) -> HealthDecision:
+    async def acquire(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> HealthDecision:
         return HealthDecision(endpoint_id=endpoint_id, allowed=True)
 
-    async def record_success(self, endpoint_id: str, ttft_ms: float | None = None) -> None:
+    async def record_success(
+        self,
+        endpoint_id: str,
+        ttft_ms: float | None = None,
+        *,
+        owner_id: str | None = None,
+    ) -> None:
         return None
 
-    async def record_provider_failure(self, endpoint_id: str, failure: Any) -> None:
+    async def record_provider_failure(
+        self, endpoint_id: str, failure: Any, *, owner_id: str | None = None
+    ) -> None:
         return None
 
 
@@ -431,18 +446,27 @@ class StaticHealth:
 async def test_initial_ranking_uses_remaining_deadline() -> None:
     health = StaticHealth({"low-cost-a": 800.0, "strong-b": 300.0, "private-c": 100.0})
     provider = CountingAdapter(SimulatorAdapter())
+    clock = Clock()
+    clock.now = 1_000.0
     async with make_harness(provider=provider, health=health) as harness:
         original = harness.store.resolve_policy
 
         async def slow_resolve(name: str, request_id: str) -> Any:
-            await asyncio.sleep(0.6)
+            clock.advance(0.6)
             return await original(name, request_id)
 
         harness.store.resolve_policy = slow_resolve
-        async with harness.client() as client:
-            response = await post_generate(client, body(first_token_ms=1000), "remaining-deadline")
-            assert response.status_code == 200, response.text
-            assert response.json()["route"]["endpoint"] == "strong-b"
+        with (
+            patch("gateway.api.routes.time", SimpleNamespace(monotonic=clock)),
+            patch("gateway.services.gateway.time", SimpleNamespace(monotonic=clock)),
+        ):
+            async with harness.client() as client:
+                response = await post_generate(
+                    client, body(first_token_ms=1000), "remaining-deadline"
+                )
+                assert response.status_code == 200, response.text
+                assert response.json()["route"]["endpoint"] == "strong-b"
+        assert provider.calls == 1
 
 
 class BlockingHealth:
@@ -453,17 +477,29 @@ class BlockingHealth:
     async def snapshot(self, endpoint_id: str) -> HealthSnapshot:
         return HealthSnapshot(endpoint_id=endpoint_id, rolling_ttft_ms=1)
 
-    async def acquire(self, endpoint_id: str) -> HealthDecision:
+    async def acquire(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> HealthDecision:
         return HealthDecision(endpoint_id=endpoint_id, allowed=True)
 
-    async def record_success(self, endpoint_id: str, ttft_ms: float | None = None) -> None:
+    async def record_success(
+        self,
+        endpoint_id: str,
+        ttft_ms: float | None = None,
+        *,
+        owner_id: str | None = None,
+    ) -> None:
         self.started.set()
         await self.release.wait()
 
-    async def record_provider_failure(self, endpoint_id: str, failure: Any) -> None:
+    async def record_provider_failure(
+        self, endpoint_id: str, failure: Any, *, owner_id: str | None = None
+    ) -> None:
         return None
 
-    async def release_probe(self, endpoint_id: str) -> None:
+    async def release_probe(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> None:
         return None
 
 
