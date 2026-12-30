@@ -1,72 +1,93 @@
 # Intelligent LLM Gateway & Router
 
-Send a request within a budget: eligibility first (tenant policy, data class, region, context, tools), then the cheapest eligible model clearing the quality floor within the deadline.
+A policy-driven LLM gateway that selects the cheapest eligible endpoint which satisfies the requested quality floor and first-token deadline. It includes atomic budget accounting, exact-match caching, streaming, immutable routing policies, request inspection, and a Next.js operations console.
 
-## Implemented MVP
+> **Status:** functional local MVP backed by a deterministic provider simulator. Postgres, Redis, failure injection, and the operations console are included. Live-provider cost and quality targets have not been evaluated.
 
-- FastAPI `POST /v1/generate` with non-streaming JSON and ordered SSE streaming.
-- Server-resolved tenant/authentication, scoped gateway keys, conservative data-class classification, and client hints that can only increase restriction.
-- Pre-cache eligibility with per-endpoint reason codes; deterministic quality/deadline/cost routing.
-- Tenant-scoped exact cache with policy/data-version binding and eligibility checks before lookup.
-- Postgres atomic budget reservations, one settlement per attempt, held ambiguous charges, and idempotency keys.
-- One eligible pre-output retry; no retry after visible output or for tool side effects.
-- Stored decision records, owner-only inspection, audited single-request operator elevation, and derived tenant aggregates.
-- Immutable policy revisions, deterministic cohort selection, optimistic publish conflicts, and rollback with in-flight revision pinning.
-- Deterministic local provider simulator with latency, 429/5xx, timeout, missing-usage, and mid-stream failure injection.
-- Next.js policy editor, cohort/rollback controls, aggregates, revision diffs, and request inspector.
+## Architecture
 
-Learned routing, semantic cache, batch inference, BYOK, and multi-region active-active remain deferred as required by the spec.
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant G as FastAPI gateway
+    participant P as Policy and router
+    participant R as Redis
+    participant D as Postgres
+    participant M as Provider adapter
 
-## Run with containers
+    C->>G: POST /v1/generate
+    G->>G: Authenticate, quota, idempotency
+    G->>P: Resolve pinned policy and eligibility
+    P->>R: Exact-cache lookup after eligibility
+    alt Cache hit
+        R-->>G: Cached output
+        G->>D: Record decision and cache hit
+    else Cache miss or bypass
+        P->>P: Rank by quality, deadline, and cost
+        G->>D: Atomically reserve budget
+        G->>M: Dispatch to selected endpoint
+        M-->>G: JSON result or ordered SSE chunks
+        G->>D: Settle, hold, or void reservation
+    end
+    G-->>C: Response with correlation ID
+```
+
+### Core guarantees
+
+| Area | Behavior |
+| --- | --- |
+| Authentication | Bearer keys are resolved to server-side tenant, data-class, quota, and scope context. Only SHA-256 key hashes are persisted. |
+| Eligibility | Policy, data class, region, context size, tool support, response-schema support, endpoint health, and price are checked before cache lookup or dispatch. |
+| Routing | Eligible endpoints are ranked deterministically using task quality floors, remaining first-token budget, estimated cost, and health signals. Every exclusion has a stored reason and phase. |
+| Sensitivity | Client data-class hints can increase restriction but can never lower the server-resolved classification. |
+| Budget | Postgres reserves the final atomic budget unit before dispatch. Each attempt settles at most once; ambiguous outcomes remain held for reconciliation. |
+| Retry | At most one retry of an explicitly retryable pre-output failure is allowed by policy. There is no retry after visible output or for side-effecting tools. |
+| Idempotency | Tenant-scoped keys replay the original result. Concurrent callers wait for the original terminal record instead of dispatching twice. |
+| Streaming | SSE events have monotonically increasing sequence numbers and explicit `done`, `interrupted`, or `error` terminal types. |
+| Policy changes | Revisions are immutable. Cohort assignment is deterministic, writes use optimistic revision checks, and in-flight requests retain their admitted revision. |
+| Inspection | The API returns stored decisions, attempts, reservations, and settlements rather than recomputing a route. |
+
+## Quick start with Docker Compose
+
+### Prerequisites
+
+- Docker with Compose v2.
+- Ports `3000`, `5433`, `6379`, `8000`, and `8001` available on the host.
+
+### Start the stack
 
 ```bash
 cp .env.example .env
 docker compose up --build
 ```
 
-Services are exposed on:
+Compose starts Postgres 16, Redis 7, the provider simulator, the FastAPI gateway, and the Next.js console. It enables demo seeds and automatic schema creation for local development.
 
-| Surface | URL |
-|---|---|
-| Gateway API | `http://localhost:8000` |
-| Provider simulator | `http://localhost:8001` |
-| Ops console | `http://localhost:3000` |
-| Postgres | `localhost:5433` |
-| Redis | `localhost:6379` |
+| Surface | Address | Purpose |
+| --- | --- | --- |
+| Operations console | <http://localhost:3000> | Policies, cohorts, rollback, aggregates, and request inspection |
+| Gateway API | <http://localhost:8000> | Generation and operations API |
+| Interactive API docs | <http://localhost:8000/docs> | FastAPI Swagger UI |
+| OpenAPI schema | <http://localhost:8000/openapi.json> | Machine-readable API contract |
+| Provider simulator | <http://localhost:8001> | Deterministic local model endpoint |
+| Postgres | `localhost:5433` | Host port for the Compose database |
+| Redis | `localhost:6379` | Cache, health, and quota state |
 
-The compose file is intended for local development. Set strong, distinct credentials before using any shared environment. `AUTO_MIGRATE` and `SEED_DEMO_DATA` are explicitly enabled there; disable demo seeds outside development and apply `migrations/001_initial.sql` followed by `migrations/002_separate_replay_bodies.sql` through the deployment migration process. The second migration is idempotent and separates exact replay state from debug inspection state on existing installations.
+The Compose database is named `llm_gateway`; its internal container port is `5432`. Postgres data persists in the `gateway-postgres` volume.
 
-## Run locally
+### Make your first request
 
-Requirements: Python 3.12+, Node 20+, Postgres 16+, and Redis for the default quota/cache/health configuration.
-
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -e '.[test]'
-cp .env.example .env
-.venv/bin/python -m gateway.bootstrap
-.venv/bin/uvicorn gateway.api.main:app --host 127.0.0.1 --port 8000
-```
-
-In another shell:
+In a second terminal, load the development credentials and send a non-streaming request:
 
 ```bash
-cd web
-npm ci
-cp .env.example .env.local
-# Set GATEWAY_ADMIN_TOKEN and GATEWAY_OWNER_TOKEN in .env.local.
-npm run dev
-```
+set -a
+source .env
+set +a
 
-`QUOTA_ENABLED=false` in `.env.example` is only for an isolated machine without Redis. The default is `true`: quota-store failures fail closed. Cache and health failures degrade without weakening eligibility or touching the Postgres ledger.
-
-## API example
-
-```bash
 curl -sS -X POST http://localhost:8000/v1/generate \
-  -H "Authorization: Bearer $GATEWAY_GENERATE_KEY" \
-  -H "Idempotency-Key: $(uuidgen)" \
-  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer ${GATEWAY_GENERATE_KEY}" \
+  -H "Idempotency-Key: quickstart-001" \
+  -H "Content-Type: application/json" \
   --data '{
     "policy": "faq-public",
     "input": "How do I reset my password?",
@@ -77,23 +98,227 @@ curl -sS -X POST http://localhost:8000/v1/generate \
   }'
 ```
 
-Use `GET /v1/requests/{id}` with the owning generate key. Admin keys can list/edit policies and read aggregates; single-request operator access requires `X-Operator-Elevation: true` and an audited `X-Operator-Reason`.
+Use a fresh idempotency key for each new logical request. Reusing a key replays the original result rather than dispatching another completion. **Non-streaming requests require `Idempotency-Key`; streaming requests accept it optionally. Keys may contain at most 255 characters.**
 
-| Resource | Purpose |
-|---|---|
-| `POST /v1/generate` | Route, reserve, dispatch, stream, and settle |
-| `GET /v1/requests/{id}` | Read the stored owner/elevated decision record |
-| `GET /v1/policies` | List immutable policy revisions |
-| `PUT /v1/policies/{name}` | Save a revision with `base_revision` and explicit deployment fields |
-| `POST /v1/policies/{name}/rollback` | Restore a revision for new requests |
-| `GET /v1/ops/aggregates` | Derive tenant request/cache/latency/spend aggregates |
-| `GET /healthz` | Process liveness |
+A generation response includes:
 
-Money is returned as decimal strings, never JSON floats. Prompt/response bodies are not stored by default. Exact idempotency replay bodies are restricted to the replay path; inspector bodies exist only with tenant debug opt-in and are redacted. Both have a configurable TTL (`BODY_LOG_TTL_SECONDS`), and expired copies are purged before replay or inspection. If an identical request is still in flight, replay waits for its terminal record using `IDEMPOTENCY_REPLAY_TIMEOUT_SECONDS` and `IDEMPOTENCY_POLL_INTERVAL_SECONDS` rather than fabricating a failure or dispatching twice. Real ASGI disconnect cleanup is shielded from repeated parent cancellation and bounded by `CANCELLATION_CLEANUP_TIMEOUT_SECONDS` (default 5 seconds); cleanup timeouts are logged.
+- `request_id`, `status`, and `correlation_id`.
+- The selected `route` and the complete eligibility/ranking `decision`.
+- `cache` status and any cache bypass reason.
+- `output`, token usage, reserved cost, and settled cost when available.
+
+Monetary values are decimal strings, not JSON floating-point numbers.
+
+For streaming, set `"stream": true` in the same payload and use `curl -N`:
+
+```bash
+curl -N -sS -X POST http://localhost:8000/v1/generate \
+  -H "Authorization: Bearer ${GATEWAY_GENERATE_KEY}" \
+  -H "Idempotency-Key: quickstart-stream-001" \
+  -H "Content-Type: application/json" \
+  --data '{
+    "policy": "faq-public",
+    "input": "Explain the gateway in two sentences.",
+    "stream": true,
+    "data_class_hint": "public"
+  }'
+```
+
+### Inspect the result
+
+Set `REQUEST_ID` to the ID returned by generation, then use the owning generate key:
+
+```bash
+REQUEST_ID='req_replace_me'
+
+curl -sS "http://localhost:8000/v1/requests/${REQUEST_ID}" \
+  -H "Authorization: Bearer ${GATEWAY_GENERATE_KEY}"
+
+curl -sS http://localhost:8000/v1/policies \
+  -H "Authorization: Bearer ${GATEWAY_ADMIN_KEY}"
+
+curl -sS 'http://localhost:8000/v1/ops/aggregates?period=monthly' \
+  -H "Authorization: Bearer ${GATEWAY_ADMIN_KEY}"
+```
+
+The quickstart uses the seeded `faq-public` policy. Its synthetic endpoints are `low-cost-a`, `strong-b`, and `private-c`; their prices and quality scores are fixtures, not live-provider data.
+
+## Local development without Docker
+
+### Prerequisites
+
+- Python 3.12 or newer.
+- Node.js 20 or newer.
+- A Postgres database and role reachable through `DATABASE_URL`.
+- Redis for the default quota, cache, and health configuration.
+
+### Gateway
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e '.[test]'
+cp .env.example .env
+# Edit DATABASE_URL and REDIS_URL for your local services.
+.venv/bin/python -m gateway.bootstrap
+.venv/bin/uvicorn gateway.api.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+`gateway.bootstrap` explicitly runs startup migration/seed work and shuts down. It is optional when `AUTO_MIGRATE=true` and `SEED_DEMO_DATA=true`, because application startup performs the same idempotent work.
+
+The root `.env.example` sets `QUOTA_ENABLED=false` for an isolated machine without Redis. The application default is `true`; quota-store failures then fail closed. Cache and health failures do not bypass policy eligibility or Postgres accounting.
+
+### Operations console
+
+In another terminal:
+
+```bash
+cd web
+npm ci
+cp .env.example .env.local
+# Set GATEWAY_ADMIN_TOKEN and GATEWAY_OWNER_TOKEN from the root .env.
+npm run dev
+```
+
+Open <http://localhost:3000>.
+
+### Standalone provider simulator
+
+The local gateway uses the in-process simulator by default. To run the simulator as a separate HTTP service:
+
+```bash
+.venv/bin/uvicorn simulator.main:app --host 127.0.0.1 --port 8001
+```
+
+Set this before starting the gateway:
+
+```bash
+export SIMULATOR_BASE_URL=http://127.0.0.1:8001
+```
+
+The simulator supports deterministic output, pre-token latency, chunk delays, timeouts, rate limits, 5xx responses, missing usage, and mid-stream disconnects. Scenarios can be supplied through its `POST /v1/endpoints/{endpoint_id}/generate` contract or directly through `SimulatorAdapter` in tests.
+
+## Configuration
+
+Settings are read from environment variables and the root `.env` file.
+
+| Variable | Default or development value | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgresql+asyncpg://gateway:gateway@localhost:5432/llm_gateway_dev` | Async Postgres connection |
+| `REDIS_URL` | `redis://localhost:6379/0` | Cache, health, and quota connection |
+| `GATEWAY_GENERATE_KEY` | Development-only value in `.env.example` | Seeds the local generate credential; override outside local development |
+| `GATEWAY_ADMIN_KEY` | Different development-only value | Seeds the local admin credential; must differ from the generate key |
+| `SIMULATOR_ENABLED` | `true` | Enables the in-process simulator when no HTTP simulator URL is set |
+| `SIMULATOR_BASE_URL` | Unset | Selects the HTTP provider adapter for the standalone simulator |
+| `QUOTA_ENABLED` | `true`; `false` in `.env.example` | Enables fail-closed Redis quota enforcement |
+| `AUTO_MIGRATE` | `true` | Runs SQLAlchemy `create_all` at startup; disable for managed deployments |
+| `SEED_DEMO_DATA` | `false`; `true` in `.env.example` and Compose | Inserts idempotent local fixtures without resetting budgets or rewriting policies |
+| `OPERATOR_ELEVATION_TTL_SECONDS` | `300` | TTL metadata recorded for audited operator elevation |
+| `BODY_LOG_TTL_SECONDS` | `86400` | Retention for exact replay and opt-in debug response bodies |
+| `IDEMPOTENCY_REPLAY_TIMEOUT_SECONDS` | `30` | Maximum wait for an identical in-flight request |
+| `IDEMPOTENCY_POLL_INTERVAL_SECONDS` | `0.01` | Delay between terminal-state checks during replay waits |
+| `CANCELLATION_CLEANUP_TIMEOUT_SECONDS` | `5` | Bound for shielded client-disconnect cleanup |
+
+The console uses separate server-only variables: `GATEWAY_BASE_URL`, `GATEWAY_ADMIN_TOKEN`, and optionally `GATEWAY_OWNER_TOKEN`. Never expose them with a `NEXT_PUBLIC_` prefix.
+
+## HTTP API
+
+| Method and path | Access | Purpose |
+| --- | --- | --- |
+| `POST /v1/generate` | `generate` scope | Validate, route, reserve, dispatch, stream, and settle |
+| `GET /v1/requests/{id}` | Owning `generate` key, or audited admin elevation | Read the stored request, decision, attempts, and usage |
+| `GET /v1/policies` | `admin` scope | List immutable policy revisions and deployment state |
+| `PUT /v1/policies/{name}` | `admin` scope | Save a revision or explicitly deploy an existing revision |
+| `POST /v1/policies/{name}/rollback` | `admin` scope | Activate an earlier revision for new requests |
+| `GET /v1/ops/aggregates` | `generate` for own tenant; `admin` for cross-tenant queries | Derive request, cache, latency, settled-spend, and held-spend aggregates |
+| `GET /healthz` | Public | Process liveness only; it is not a dependency-readiness check |
+
+Policy writes accept `document`, `base_revision`, `cohort_percent`, and `activate_revision`. Saving without an activation target creates a new revision. Deployment-only activation requires the document to match the existing target revision. Rollback accepts `activate_revision` and optional `base_revision` for optimistic concurrency.
+
+Admin scope alone does **not** bypass tenant isolation for request inspection. Cross-tenant operator access requires both headers:
+
+```text
+X-Operator-Elevation: true
+X-Operator-Reason: support-ticket-123
+```
+
+Each elevation is audited and applies to that single inspection.
+
+### Errors
+
+Errors use a consistent envelope:
+
+```json
+{
+  "error": {
+    "code": "policy_denied",
+    "message": "human-readable summary",
+    "reasons": []
+  },
+  "correlation_id": "corr_example"
+}
+```
+
+Common status meanings include `400` for invalid requests, `401` for authentication failures, `403` for authorization/policy denial, `404` for missing or tenant-isolated records, `409` for revision or in-flight idempotency conflicts, `422` for tool/response-schema validation, `429` for budget exhaustion, and `503` for unavailable dependencies or endpoints. Responses also carry `X-Correlation-ID` and `X-Trace-ID` headers.
+
+### SSE events
+
+| Event | Meaning |
+| --- | --- |
+| `decision` | Initial request ID, route, cache status, policy revision, and correlation ID |
+| `token` | Zero or more ordered output chunks |
+| `done` | Successful terminal event with usage and finish reason |
+| `interrupted` | Terminal failure after visible output; usage and error code are included when available |
+| `error` | Terminal failure before visible output |
+
+Every event payload contains `sequence`. Idempotent stream replays mark the initial decision with `idempotent_replay: true` and reproduce terminal metadata plus the stored output while that replay body is still retained.
+
+## Operations and failure semantics
+
+The console provides policy editing and field-level revision diffs, deterministic cohort publication, rollback, tenant aggregates, and stored-request inspection. It is an operator tool, not a substitute for deployment-level authentication; place it behind your SSO, reverse proxy, or other operator authentication.
+
+| Condition | Gateway behavior |
+| --- | --- |
+| Quota store unavailable | Fails closed when `QUOTA_ENABLED=true`; no provider dispatch |
+| Cache unavailable | Degrades to bypass/miss after eligibility; policy and ledger guarantees remain intact |
+| Budget store unavailable | Refuses the request rather than risking an unaccounted completion |
+| Ambiguous provider outcome | Holds the reservation for reconciliation instead of assuming zero cost or retrying blindly |
+| Visible stream interrupted | Stores `interrupted`, preserves output/usage metadata, and emits the appropriate terminal event when the client remains connected |
+| Client disconnect | Runs probe and ledger cleanup inside a bounded AnyIO shield so repeated ASGI cancellation does not leave the request pending |
+| Cleanup deadline exceeded | Logs the cleanup timeout; operators may need to reconcile any request still pending or held |
+
+Response bodies have separate purposes and columns:
+
+- `replay_body` preserves the exact output needed for idempotent replay.
+- `response_body` is used only for explicit tenant debug logging and is redacted before storage.
+- Expired bodies are purged before replay or inspection according to `BODY_LOG_TTL_SECONDS`.
+- The inspector reads stored records; it does not recompute routing decisions.
+
+## Project layout
+
+```text
+.
+├── gateway/
+│   ├── api/          # FastAPI routes, schemas, errors, and composition root
+│   ├── domain/       # Pure eligibility, classification, and ranking logic
+│   ├── providers/    # Provider protocol, simulator, and HTTP adapter
+│   ├── services/     # Gateway pipeline, Postgres, ledger, Redis, and events
+│   ├── contracts.py  # Shared domain and provider contracts
+│   ├── models.py     # SQLAlchemy persistence models
+│   ├── security.py   # Bearer authentication and authorization primitives
+│   └── config.py     # Environment-backed settings
+├── simulator/        # Standalone deterministic provider simulator
+├── web/              # Next.js operations console and server-side API proxy
+├── migrations/       # Ordered SQL migrations for managed deployments
+├── tests/            # Domain, infrastructure, ledger, HTTP, and ASGI tests
+├── docs/SPEC.md      # Full requirements and deferred-feature gates
+├── compose.yaml      # Local multi-service stack
+├── Dockerfile        # Gateway and simulator image
+└── pyproject.toml    # Python dependencies and test configuration
+```
 
 ## Verification
 
-Use a disposable Postgres database for the ledger and HTTP tests; the fixtures drop and recreate only the project tables in that database.
+Use a **disposable** Postgres database for the test suite. Fixtures drop and recreate project tables in the configured test database.
 
 ```bash
 TEST_DATABASE_URL=postgresql+asyncpg://gateway:gateway@localhost:5432/llm_gateway_test \
@@ -104,13 +329,33 @@ npm run typecheck
 npm run build
 ```
 
-The tests cover concurrent final-unit reservations, exactly-once settlement, held usage, idempotency races, tenant/cache isolation, eligibility before cache, policy changes and rollback, pre-output retry, terminal SSE interruption, validation, redaction, and retention.
+Coverage includes:
 
-## Evidence boundary
+- Concurrent final-unit budget reservations and exactly-once settlement.
+- Held usage, ambiguous disconnects, and cancellation after reservation or settlement commits.
+- Idempotency races, exact replay, tenant isolation, and cache invalidation.
+- Eligibility before cache, quality/deadline/cost routing, and pre-output retry.
+- Policy publication, deterministic cohorts, optimistic conflicts, and rollback.
+- Tool/JSON Schema validation, sensitivity classification, redaction, and retention.
+- Ordered SSE interruption and a real ASGI 2.3 `http.disconnect` regression with shielded cleanup.
 
-Seed prices and quality scores are synthetic simulator fixtures, not live-provider prices or measured model quality. No live-provider credentials or 1,000-prompt labelled dataset are included, so this repository does **not** claim the spec's ≥20% spend reduction, ≤2-point pass-rate drop, 50-rps overhead, or other evaluation targets. Simulator results and future live-provider results must be reported separately with dataset split, denominator, model IDs, price version, and date.
+Tests use the deterministic simulator and explicit fault injection; no live-provider credentials are required. Postgres is required for the ledger and HTTP integration tests.
 
-The seed uses a single `monthly` budget row. Calendar reset behavior and overage approval remain explicit deployment decisions from the spec's open questions; do not infer an invoicing system from this ledger.
+## Deployment notes
 
----
-Private portfolio project. Full requirements and deferred-feature gates: `docs/SPEC.md`.
+1. Replace all development credentials with distinct, high-entropy values and protect them with your secret manager.
+2. Disable `SEED_DEMO_DATA` outside local development.
+3. Disable `AUTO_MIGRATE` when using a managed migration process. Apply `migrations/001_initial.sql`, then `migrations/002_separate_replay_bodies.sql`; the second migration records a marker so reruns do not overwrite newer split-body data.
+4. Restrict network access to Postgres and Redis, terminate TLS at the public edge, and put the operations console behind operator authentication.
+5. Add separate dependency-readiness checks; `/healthz` only reports process liveness.
+6. Decide calendar budget-reset and overage-approval behavior for your deployment. The seed contains a single `monthly` budget row and is not an invoicing system.
+
+## Current scope and evidence boundary
+
+Deferred features include learned routing, semantic cache, batch inference, BYOK, and multi-region active-active deployment.
+
+Seed prices and quality scores are synthetic simulator fixtures. This repository does not include live-provider credentials or the specified 1,000-prompt labelled evaluation dataset, so it does **not** claim the specification's targets of at least 20% spend reduction, at most a 2-point pass-rate drop, or 50-rps overhead.
+
+Future simulator and live-provider evaluations should be reported separately with the dataset split, denominator, model IDs, price version, evaluation date, and raw results.
+
+Full requirements and acceptance gates: [`docs/SPEC.md`](docs/SPEC.md).
