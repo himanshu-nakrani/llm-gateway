@@ -39,6 +39,9 @@ services:
       GATEWAY_GENERATE_KEY: ${GATEWAY_GENERATE_KEY:-dev-generate-key-0123456789abcdef0123456789abcdef}
       GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:-dev-admin-key-0123456789abcdef0123456789abcdef}
       SIMULATOR_BASE_URL: http://simulator:8001
+      QUOTA_ENABLED: "true"
+      AUTO_MIGRATE: "true"
+      SEED_DEMO_DATA: "true"
     ports:
       - "8000:8000"
     depends_on:
@@ -52,8 +55,9 @@ services:
   web:
     build: ./web
     environment:
-      GATEWAY_API_URL: http://gateway:8000
-      GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:-dev-admin-key-0123456789abcdef0123456789abcdef}
+      GATEWAY_BASE_URL: http://gateway:8000
+      GATEWAY_ADMIN_TOKEN: ${GATEWAY_ADMIN_KEY:-dev-admin-key-0123456789abcdef0123456789abcdef}
+      GATEWAY_OWNER_TOKEN: ${GATEWAY_GENERATE_KEY:-dev-generate-key-0123456789abcdef0123456789abcdef}
     ports:
       - "3000:3000"
     depends_on:
