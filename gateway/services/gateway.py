@@ -13,7 +13,7 @@ import hashlib
 import json
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from math import ceil
 from typing import Any, AsyncIterator, Mapping, Sequence
@@ -72,6 +72,7 @@ from gateway.security import AuthContext, AuthenticationError, Authenticator, be
 from gateway.services.events import StreamEvent
 from gateway.services.health import merge_endpoint_facts
 from gateway.services.ledger import SettlementConflict
+from gateway.services.privacy import expired, redact_text
 from gateway.services.postgres import (
     IdempotencyConflict,
     PolicyNotFound,
@@ -290,6 +291,8 @@ class GatewayService:
     ) -> tuple[Request | None, _RequestState | None]:
         auth.require("generate")
         body_hash = _body_hash(payload)
+        if idempotency_key is not None:
+            await self.store.purge_expired_bodies(utcnow())
         if idempotency_key is not None:
             existing = await self.store.get_request_by_idempotency(auth.tenant_id, idempotency_key)
             if existing is not None:
@@ -910,7 +913,20 @@ class GatewayService:
             return
         state.status = status
         state.decision["usage"] = self._usage_dict(state)
-        body = output if (state.idempotency_key is not None or state.auth.logging_enabled) else None
+        if output is None:
+            body = None
+        elif state.idempotency_key is not None:
+            # Replay requires the exact original response, not a redacted copy.
+            body = output
+        elif state.auth.logging_enabled:
+            body = redact_text(output)
+        else:
+            body = None
+        body_expires_at = (
+            utcnow() + timedelta(seconds=self.settings.body_log_ttl_seconds)
+            if body is not None
+            else None
+        )
         await self.store.update_request(
             request_id=state.request_id,
             tenant_id=state.auth.tenant_id,
@@ -920,6 +936,7 @@ class GatewayService:
             completed_at=utcnow(),
             decision_document=state.decision,
             response_body=body,
+            response_body_expires_at=body_expires_at,
         )
         await self._append(
             state,
@@ -1305,6 +1322,11 @@ class GatewayService:
                 sequence,
             ).encode()
 
+    def _stored_body(self, row: Request) -> str | None:
+        if expired(row.response_body_expires_at, utcnow()):
+            return None
+        return row.response_body
+
     def _record_response(self, row: Request) -> GenerateResponse:
         document = dict(row.decision_document or {})
         route_data = document.get("route")
@@ -1319,7 +1341,7 @@ class GatewayService:
             route=route,
             decision=_decision_view(document, row),
             cache=CacheView(status=row.cache_status, reason=row.cache_reason),
-            output=row.response_body,
+            output=self._stored_body(row),
             usage=usage,
             correlation_id=row.correlation_id,
             status=row.status,
@@ -1372,7 +1394,7 @@ class GatewayService:
             cache=response.cache,
             attempts=attempts,
             usage=response.usage,
-            output=row.response_body,
+            output=self._stored_body(row),
             correlation_id=row.correlation_id,
             trace_id=row.trace_id or row.correlation_id,
             created_at=row.created_at,
@@ -1385,6 +1407,7 @@ class GatewayService:
         request_id: str,
         operator_reason: str | None = None,
     ) -> RequestView:
+        await self.store.purge_expired_bodies(utcnow())
         if operator_reason is not None:
             auth.require("admin")
             row = await self.store.get_request_for_operator(request_id)

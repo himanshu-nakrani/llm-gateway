@@ -7,6 +7,7 @@ import json
 import os
 import uuid
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, AsyncIterator
@@ -536,3 +537,37 @@ async def test_cache_outage_does_not_fail_paid_generation() -> None:
             response = await post_generate(client, body(), "cache-outage")
             assert response.status_code == 200, response.text
             assert response.json()["cache"] == {"status": "bypassed", "reason": "cache_unavailable"}
+
+
+@pytest.mark.asyncio
+async def test_optional_body_logging_redacts_and_purges_expired_bodies() -> None:
+    from gateway.models import Request, utcnow
+
+    provider = SimulatorAdapter(
+        {"low-cost-a": SimulatorScenario(chunks=("sk_abcdefgh123456",))}
+    )
+    async with make_harness(provider=provider) as harness:
+        async with harness.sessions.begin() as session:
+            tenant = await session.get(Tenant, "tenant-dev")
+            assert tenant is not None
+            tenant.logging_enabled = True
+        async with harness.client() as client:
+            response = await client.post(
+                "/v1/generate", json=body(stream=True), headers=headers()
+            )
+            assert response.status_code == 200, response.text
+            request_id = sse_events(response.text)[0][1]["request_id"]
+            inspected = await client.get(f"/v1/requests/{request_id}", headers=headers())
+            assert inspected.status_code == 200
+            assert inspected.json()["output"] == "[redacted]"
+        async with harness.sessions.begin() as session:
+            row = await session.get(Request, request_id)
+            assert row is not None
+            row.response_body_expires_at = utcnow() - timedelta(seconds=1)
+        async with harness.client() as client:
+            expired_record = await client.get(f"/v1/requests/{request_id}", headers=headers())
+            assert expired_record.status_code == 200
+            assert expired_record.json()["output"] is None
+        async with harness.sessions() as session:
+            row = await session.get(Request, request_id)
+            assert row is not None and row.response_body is None

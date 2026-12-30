@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://gateway:gateway@localhost:5432/llm_gateway_dev"
     redis_url: str = "redis://localhost:6379/0"
     operator_elevation_ttl_seconds: int = 300
+    body_log_ttl_seconds: int = 86400
     simulator_enabled: bool = True
     simulator_base_url: str | None = None
     quota_enabled: bool = True

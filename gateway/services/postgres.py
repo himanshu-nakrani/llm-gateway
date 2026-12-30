@@ -25,7 +25,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -529,6 +529,7 @@ class PostgresStore:
         completed_at: datetime | None | object = _UNSET,
         decision_document: Mapping[str, Any] | None | object = _UNSET,
         response_body: str | None | object = _UNSET,
+        response_body_expires_at: datetime | None | object = _UNSET,
     ) -> Request | None:
         """Update mutable request state only when the tenant owns the request."""
 
@@ -578,8 +579,24 @@ class PostgresStore:
                     )
             if response_body is not _UNSET:
                 row.response_body = response_body  # type: ignore[assignment]
+            if response_body_expires_at is not _UNSET:
+                row.response_body_expires_at = response_body_expires_at  # type: ignore[assignment]
             await session.flush()
             return row
+
+    async def purge_expired_bodies(self, now: datetime) -> int:
+        """Remove expired optional bodies before replay or inspection."""
+
+        async with self._sessions.begin() as session:
+            result = await session.execute(
+                update(Request)
+                .where(
+                    Request.response_body_expires_at.is_not(None),
+                    Request.response_body_expires_at <= now,
+                )
+                .values(response_body=None, response_body_expires_at=None)
+            )
+            return int(result.rowcount or 0)
 
     async def record_attempt(
         self,

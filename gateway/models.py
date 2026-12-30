@@ -251,6 +251,7 @@ class Request(TimestampMixin, Base):
     # Bodies are absent by default.  The service sets this only for
     # idempotent replay or an explicit tenant logging opt-in.
     response_body: Mapped[str | None] = mapped_column(Text)
+    response_body_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     selected_endpoint_id: Mapped[str | None] = mapped_column(ForeignKey("endpoint.id"))
     failure_code: Mapped[str | None] = mapped_column(String(64))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

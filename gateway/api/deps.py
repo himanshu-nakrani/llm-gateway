@@ -9,7 +9,7 @@ import redis.asyncio as redis
 
 from gateway.config import Settings, get_settings
 from gateway.db import create_engine, create_session_factory
-from gateway.models import Base
+from gateway.models import Base, utcnow
 from gateway.providers import HTTPProviderAdapter, SimulatorAdapter
 from gateway.security import Authenticator
 from gateway.services.cache import RedisCacheStore
@@ -28,6 +28,7 @@ class RuntimeResources:
     sessions: Any
     redis: Any
     provider: Any
+    store: Any
 
     async def startup(self) -> None:
         if self.settings.auto_migrate:
@@ -35,6 +36,7 @@ class RuntimeResources:
                 await connection.run_sync(Base.metadata.create_all)
         if self.settings.seed_demo_data:
             await seed_database(self.sessions)
+        await self.store.purge_expired_bodies(utcnow())
 
     async def shutdown(self) -> None:
         close_provider = getattr(self.provider, "aclose", None)
@@ -65,6 +67,7 @@ def build_runtime() -> tuple[GatewayService, Authenticator]:
         sessions=sessions,
         redis=redis_client,
         provider=provider,
+        store=store,
     )
     service = GatewayService(
         store=store,
