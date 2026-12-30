@@ -220,6 +220,8 @@ class _RequestState:
     output_total: int | None = None
     output_parts: list[str] = field(default_factory=list)
     status: str = "pending"
+    finish_reason: str | None = None
+    terminal_code: str | None = None
     finalized: bool = False
     sse_sequence: int = 0
     current_attempt: _AttemptContext | None = None
@@ -230,10 +232,11 @@ class _AttemptContext:
     attempt_id: str
     ordinal: int
     fact: EndpointFacts
-    reservation: Reservation
+    reservation: Reservation | None
     started: float
     probe: bool = False
     outcome_recorded: bool = False
+    health_recorded: bool = False
     outcome: str | None = None
 
 
@@ -656,9 +659,18 @@ class GatewayService:
             raise APIError(503, "no_eligible_endpoint_available", "no route is available")
         ordinal = state.attempts
         state.attempts += 1
-        attempt_id = f"att_{uuid4().hex}"
+        attempt = _AttemptContext(
+            attempt_id=f"att_{uuid4().hex}",
+            ordinal=ordinal,
+            fact=fact,
+            reservation=None,
+            started=time.monotonic(),
+        )
+        # Track before the first await so retry-gap cancellation cannot clean
+        # up the previous attempt or lose this attempt's reservation/probe.
+        state.current_attempt = attempt
         await self.store.record_attempt(
-            attempt_id=attempt_id,
+            attempt_id=attempt.attempt_id,
             request_id=state.request_id,
             ordinal=ordinal,
             endpoint_id=fact.endpoint.id,
@@ -670,30 +682,35 @@ class GatewayService:
                 tenant_id=state.auth.tenant_id,
                 period=state.policy.document.budget_period,
                 request_id=state.request_id,
-                attempt_id=attempt_id,
+                attempt_id=attempt.attempt_id,
                 amount=amount,
                 price_version=fact.price.version,
             )
         except BudgetExceeded as exc:
             await self.store.record_attempt(
-                attempt_id=attempt_id,
+                attempt_id=attempt.attempt_id,
                 request_id=state.request_id,
                 ordinal=ordinal,
                 endpoint_id=fact.endpoint.id,
                 outcome="budget_exceeded",
                 failure_code="budget_exceeded",
             )
+            attempt.outcome = "budget_exceeded"
+            attempt.outcome_recorded = True
             raise APIError(429, "budget_exceeded", "tenant budget exceeded") from exc
         except BudgetStoreUnavailable as exc:
             await self.store.record_attempt(
-                attempt_id=attempt_id,
+                attempt_id=attempt.attempt_id,
                 request_id=state.request_id,
                 ordinal=ordinal,
                 endpoint_id=fact.endpoint.id,
                 outcome="budget_store_unavailable",
                 failure_code="budget_store_unavailable",
             )
+            attempt.outcome = "budget_store_unavailable"
+            attempt.outcome_recorded = True
             raise APIError(503, "budget_store_unavailable", "budget store is unavailable") from exc
+        attempt.reservation = reservation
         state.reserved_total += reservation.reserved_usd
         state.attempted_endpoints.add(fact.endpoint.id)
         admission = None
@@ -705,25 +722,29 @@ class GatewayService:
                 admission = None
             if admission is not None and not admission.allowed:
                 await self.ledger.void(
-                    attempt_id=attempt_id, reason="endpoint_unavailable_before_dispatch"
+                    attempt_id=attempt.attempt_id,
+                    reason="endpoint_unavailable_before_dispatch",
                 )
                 if state.settled_total is None:
                     state.settled_total = _ZERO
                 await self.store.record_attempt(
-                    attempt_id=attempt_id,
+                    attempt_id=attempt.attempt_id,
                     request_id=state.request_id,
                     ordinal=ordinal,
                     endpoint_id=fact.endpoint.id,
                     outcome="endpoint_unavailable",
                     failure_code="no_eligible_endpoint_available",
                 )
+                attempt.outcome = "endpoint_unavailable"
+                attempt.outcome_recorded = True
+                attempt.health_recorded = True
                 return None
-        probe = bool(
+        attempt.probe = bool(
             admission is not None and admission.allowed and admission.half_open
         )
         try:
             await self.store.record_attempt(
-                attempt_id=attempt_id,
+                attempt_id=attempt.attempt_id,
                 request_id=state.request_id,
                 ordinal=ordinal,
                 endpoint_id=fact.endpoint.id,
@@ -733,7 +754,7 @@ class GatewayService:
                 state,
                 "attempt.reserved",
                 {
-                    "attempt_id": attempt_id,
+                    "attempt_id": attempt.attempt_id,
                     "ordinal": ordinal,
                     "endpoint": fact.endpoint.id,
                     "reserved_usd": reservation.reserved_usd,
@@ -741,29 +762,26 @@ class GatewayService:
                 },
             )
         except BaseException:
-            if probe and self.health is not None:
+            if attempt.probe and self.health is not None:
+                attempt.health_recorded = True
                 await self.health.release_probe(fact.endpoint.id)
             raise
-        return _AttemptContext(
-            attempt_id=attempt_id,
-            ordinal=ordinal,
-            fact=fact,
-            reservation=reservation,
-            started=time.monotonic(),
-            probe=probe,
-        )
+        attempt.started = time.monotonic()
+        return attempt
 
     async def _release_abandoned_probe(self, attempt: _AttemptContext) -> None:
-        if attempt.probe and not attempt.outcome_recorded and self.health is not None:
-            attempt.outcome_recorded = True
+        if attempt.probe and not attempt.health_recorded and self.health is not None:
+            attempt.health_recorded = True
             await self.health.release_probe(attempt.fact.endpoint.id)
 
     async def _cancel_attempt(
         self, state: _RequestState, attempt: _AttemptContext, *, visible: bool
     ) -> None:
         if state.finalized:
+            await self._release_abandoned_probe(attempt)
             return
         if attempt.outcome_recorded:
+            await self._release_abandoned_probe(attempt)
             status = (
                 "succeeded"
                 if attempt.outcome in {"succeeded", "completed_usage_unknown"}
@@ -924,6 +942,8 @@ class GatewayService:
             provider_request_id=provider_request_id,
             failure_code=failure_code,
         )
+        attempt.outcome = outcome
+        attempt.outcome_recorded = True
         await self._append(
             state,
             event_type,
@@ -982,6 +1002,8 @@ class GatewayService:
                 latency_ms=int((time.monotonic() - attempt.started) * 1000),
                 failure_code=error.code,
             )
+            attempt.outcome = outcome
+            attempt.outcome_recorded = True
             await self._append(
                 state,
                 "attempt.failed",
@@ -995,8 +1017,7 @@ class GatewayService:
             )
         if self.health is not None:
             await self.health.record_provider_failure(attempt.fact.endpoint.id, error)
-        attempt.outcome = outcome
-        attempt.outcome_recorded = True
+        attempt.health_recorded = True
 
     def _usage_dict(self, state: _RequestState) -> dict[str, Any]:
         return {
@@ -1018,6 +1039,8 @@ class GatewayService:
             return
         state.status = status
         state.decision["usage"] = self._usage_dict(state)
+        state.decision["finish_reason"] = state.finish_reason
+        state.decision["terminal_code"] = state.terminal_code
         debug_body = (
             redact_text(output)
             if output is not None and state.auth.logging_enabled
@@ -1047,12 +1070,19 @@ class GatewayService:
         await self._append(
             state,
             f"request.{status}",
-            {"status": status, "failure_code": failure_code, "usage": state.decision["usage"]},
+            {
+                "status": status,
+                "failure_code": failure_code,
+                "usage": state.decision["usage"],
+                "finish_reason": state.finish_reason,
+                "terminal_code": state.terminal_code,
+            },
         )
         state.finalized = True
 
     async def _ensure_failed(self, state: _RequestState, code: str) -> None:
         if not state.finalized:
+            state.terminal_code = code
             if state.current_attempt is not None:
                 await self._release_abandoned_probe(state.current_attempt)
             await self._complete(state, "failed", failure_code=code)
@@ -1060,6 +1090,7 @@ class GatewayService:
     async def _complete_stream_error(
         self, state: _RequestState, *, visible: bool, code: str
     ) -> str:
+        state.terminal_code = code
         if state.current_attempt is not None:
             await self._release_abandoned_probe(state.current_attempt)
         if visible:
@@ -1090,6 +1121,7 @@ class GatewayService:
 
     async def _dispatch_nonstream(self, state: _RequestState) -> ProviderResult:
         while True:
+            state.current_attempt = None
             attempt = await self._begin_attempt(state)
             if attempt is not None:
                 state.current_attempt = attempt
@@ -1133,9 +1165,9 @@ class GatewayService:
             )
             if self.health is not None:
                 await self.health.record_success(attempt.fact.endpoint.id, ttft)
-            attempt.outcome = "succeeded" if result.usage is not None else "completed_usage_unknown"
-            attempt.outcome_recorded = True
+            attempt.health_recorded = True
             state.output_parts = [result.text]
+            state.finish_reason = result.finish_reason
             await self._complete(state, "succeeded", output=result.text)
             if (
                 state.fingerprint is not None
@@ -1184,6 +1216,7 @@ class GatewayService:
                 state.output_total = cached.usage.output_tokens
                 state.reserved_total = _ZERO
                 state.settled_total = _ZERO
+                state.finish_reason = cached.finish_reason
                 await self._complete(state, "succeeded", output=cached.output)
                 return self._state_response(state, cached.output)
             result = await self._dispatch_nonstream(state)
@@ -1264,6 +1297,7 @@ class GatewayService:
                 state.output_total = cached.usage.output_tokens
                 state.reserved_total = _ZERO
                 state.settled_total = _ZERO
+                state.finish_reason = cached.finish_reason
                 yield self._stream_decision(state)
                 if cached.output:
                     visible = True
@@ -1277,6 +1311,7 @@ class GatewayService:
                 return
 
             while True:
+                state.current_attempt = None
                 attempt = await self._begin_attempt(state)
                 if attempt is not None:
                     state.current_attempt = attempt
@@ -1327,9 +1362,9 @@ class GatewayService:
                     )
                     if self.health is not None:
                         await self.health.record_success(attempt.fact.endpoint.id, ttft_ms)
-                    attempt.outcome = "succeeded" if usage is not None else "completed_usage_unknown"
-                    attempt.outcome_recorded = True
+                    attempt.health_recorded = True
                     output = "".join(state.output_parts)
+                    state.finish_reason = finish_reason
                     await self._complete(state, "succeeded", output=output)
                     if (
                         state.fingerprint is not None
@@ -1367,6 +1402,7 @@ class GatewayService:
                         continue
                     output = "".join(state.output_parts)
                     if visible:
+                        state.terminal_code = error.code
                         await self._complete(
                             state, "interrupted", output=output, failure_code=error.code
                         )
@@ -1380,6 +1416,7 @@ class GatewayService:
                             },
                         )
                     else:
+                        state.terminal_code = error.code
                         await self._complete(state, "failed", failure_code=error.code)
                         yield self._sse(
                             state,
@@ -1452,6 +1489,9 @@ class GatewayService:
 
     async def _replay_stream(self, row: Request) -> AsyncIterator[str]:
         response = self._record_response(row, replay=True)
+        document = dict(row.decision_document or {})
+        finish_reason = str(document.get("finish_reason") or "stop")
+        usage = response.usage.model_dump() if response.usage else None
         decision = {
             "request_id": response.request_id,
             "route": response.route.model_dump() if response.route else None,
@@ -1470,19 +1510,35 @@ class GatewayService:
         if response.status == "succeeded":
             yield StreamEvent(
                 "done",
-                {"usage": response.usage.model_dump() if response.usage else None, "finish_reason": "stop", "sequence": sequence},
+                {"usage": usage, "finish_reason": finish_reason, "sequence": sequence},
                 sequence,
             ).encode()
         elif response.status == "interrupted":
+            terminal_code = str(
+                document.get("terminal_code") or row.failure_code or "provider_disconnected"
+            )
             yield StreamEvent(
                 "interrupted",
-                {"error": {"code": "provider_disconnected", "message": "provider stream interrupted"}, "sequence": sequence},
+                {
+                    "error": {"code": terminal_code, "message": "provider stream interrupted"},
+                    "usage": usage,
+                    "correlation_id": response.correlation_id,
+                    "sequence": sequence,
+                },
                 sequence,
             ).encode()
         else:
+            terminal_code = str(
+                document.get("terminal_code") or row.failure_code or "provider_unavailable"
+            )
             yield StreamEvent(
                 "error",
-                {"error": {"code": row.failure_code or "provider_unavailable", "message": "original request failed"}, "sequence": sequence},
+                {
+                    "error": {"code": terminal_code, "message": "original request failed"},
+                    "usage": usage,
+                    "correlation_id": response.correlation_id,
+                    "sequence": sequence,
+                },
                 sequence,
             ).encode()
 

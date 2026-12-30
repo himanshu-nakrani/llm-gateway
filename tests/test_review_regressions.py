@@ -13,6 +13,7 @@ from sqlalchemy import select
 from gateway.contracts import (
     BudgetStoreUnavailable,
     DataClass,
+    EndpointSpec,
     GenerateRequest,
     ProviderChunk,
     ProviderFailure,
@@ -441,3 +442,200 @@ async def test_initial_ranking_uses_remaining_deadline() -> None:
             response = await post_generate(client, body(first_token_ms=1000), "remaining-deadline")
             assert response.status_code == 200, response.text
             assert response.json()["route"]["endpoint"] == "strong-b"
+
+
+class BlockingHealth:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def snapshot(self, endpoint_id: str) -> HealthSnapshot:
+        return HealthSnapshot(endpoint_id=endpoint_id, rolling_ttft_ms=1)
+
+    async def acquire(self, endpoint_id: str) -> HealthDecision:
+        return HealthDecision(endpoint_id=endpoint_id, allowed=True)
+
+    async def record_success(self, endpoint_id: str, ttft_ms: float | None = None) -> None:
+        self.started.set()
+        await self.release.wait()
+
+    async def record_provider_failure(self, endpoint_id: str, failure: Any) -> None:
+        return None
+
+    async def release_probe(self, endpoint_id: str) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_health_recording_preserves_provider_outcome() -> None:
+    health = BlockingHealth()
+    async with make_harness(health=health) as harness:
+        task = asyncio.create_task(
+            harness.service.generate(
+                auth=direct_auth(),
+                payload=GenerateRequest.model_validate(body()),
+                idempotency_key="cancel-health-record",
+                correlation_id="corr-cancel-health-record",
+                trace_id="trace-cancel-health-record",
+                admission_started=time.monotonic(),
+            )
+        )
+        await health.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        health.release.set()
+        row = await harness.store.get_request_by_idempotency("tenant-dev", "cancel-health-record")
+        assert row is not None
+        assert row.status == "succeeded"
+        assert row.attempts[0].outcome == "succeeded"
+        assert all(event.event_type != "attempt.cancelled" for event in row.events)
+
+
+class BlockingSecondReservation:
+    def __init__(self) -> None:
+        self.delegate: PostgresLedger | None = None
+        self.calls = 0
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def reserve(self, **kwargs: Any) -> Any:
+        assert self.delegate is not None
+        self.calls += 1
+        result = await self.delegate.reserve(**kwargs)
+        if self.calls == 2:
+            self.started.set()
+            await self.release.wait()
+        return result
+
+    async def settle(self, **kwargs: Any) -> Any:
+        assert self.delegate is not None
+        return await self.delegate.settle(**kwargs)
+
+    async def void(self, **kwargs: Any) -> Any:
+        assert self.delegate is not None
+        return await self.delegate.void(**kwargs)
+
+
+class FailFirstAdapter:
+    def __init__(self) -> None:
+        self.strong_calls = 0
+
+    async def generate(self, endpoint: Any, request: Any, timeout_ms: int) -> Any:
+        if endpoint.id == "low-cost-a":
+            raise ProviderFailure("rate_limited", "limited", retryable=True)
+        self.strong_calls += 1
+        raise AssertionError("second provider should not dispatch during this cancellation")
+
+    def stream(self, endpoint: Any, request: Any, timeout_ms: int) -> Any:
+        raise AssertionError("streaming was not expected")
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_second_reservation_tracks_second_attempt() -> None:
+    ledger = BlockingSecondReservation()
+    provider = FailFirstAdapter()
+    async with make_harness(provider=provider, ledger=ledger) as harness:
+        ledger.delegate = PostgresLedger(harness.sessions)
+        task = asyncio.create_task(
+            harness.service.generate(
+                auth=direct_auth(),
+                payload=GenerateRequest.model_validate(body()),
+                idempotency_key="cancel-second-reservation",
+                correlation_id="corr-cancel-second-reservation",
+                trace_id="trace-cancel-second-reservation",
+                admission_started=time.monotonic(),
+            )
+        )
+        await ledger.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        ledger.release.set()
+        row = await harness.store.get_request_by_idempotency("tenant-dev", "cancel-second-reservation")
+        assert row is not None
+        assert [attempt.outcome for attempt in row.attempts] == ["rate_limited", "cancelled"]
+        assert row.attempts[1].reservation is not None
+        assert row.attempts[1].reservation.state == "held"
+        assert provider.strong_calls == 0
+
+
+class MetadataStreamAdapter:
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+        self.calls = 0
+
+    async def generate(self, endpoint: Any, request: Any, timeout_ms: int) -> Any:
+        raise AssertionError("non-streaming dispatch was not expected")
+
+    def stream(self, endpoint: Any, request: Any, timeout_ms: int) -> Any:
+        self.calls += 1
+        return self._stream()
+
+    async def _stream(self) -> Any:
+        if self.mode == "length":
+            yield ProviderChunk(
+                text="finite",
+                usage=Usage(input_tokens=2, output_tokens=3),
+                finish_reason="length",
+            )
+            return
+        yield ProviderChunk(text="partial")
+        raise ProviderFailure(
+            "budget_store_unavailable",
+            "ledger unavailable",
+            retryable=False,
+            usage=Usage(input_tokens=2, output_tokens=1),
+        )
+
+
+@pytest.mark.asyncio
+async def test_replay_preserves_finish_reason_and_terminal_metadata() -> None:
+    for mode, terminal in (("length", "done"), ("interrupted", "interrupted")):
+        provider = MetadataStreamAdapter(mode)
+        async with make_harness(provider=provider) as harness:
+            async with harness.client() as client:
+                first = await post_generate(client, body(stream=True), f"metadata-{mode}")
+                first_events = sse_events(first.text)
+                replay = await post_generate(client, body(stream=True), f"metadata-{mode}")
+                replay_events = sse_events(replay.text)
+                assert first_events[-1][0] == replay_events[-1][0] == terminal
+                if mode == "length":
+                    assert first_events[-1][1]["finish_reason"] == "length"
+                    assert replay_events[-1][1]["finish_reason"] == "length"
+                    assert replay_events[-1][1]["usage"] == first_events[-1][1]["usage"]
+                else:
+                    assert first_events[-1][1]["error"]["code"] == "budget_store_unavailable"
+                    assert replay_events[-1][1]["error"]["code"] == "budget_store_unavailable"
+                    assert replay_events[-1][1]["usage"] == first_events[-1][1]["usage"]
+            assert provider.calls == 1
+
+
+class EmptyThenStallStream(httpx.AsyncByteStream):
+    async def __aiter__(self) -> Any:
+        yield b'event: token\ndata: {"text":""}\n\n'
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_empty_token_does_not_stop_first_token_deadline() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=EmptyThenStallStream(),
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    adapter = HTTPProviderAdapter("http://simulator", client=http_client)
+    endpoint = EndpointSpec(id="low-cost-a", provider="simulator", model="model")
+    request = GenerateRequest(policy="faq-public", input="hello", stream=True)
+    started = time.monotonic()
+    try:
+        with pytest.raises(ProviderFailure) as caught:
+            async for _ in adapter.stream(endpoint, request, timeout_ms=30):
+                pass
+        assert caught.value.code == "timeout"
+        assert time.monotonic() - started < 0.5
+    finally:
+        await http_client.aclose()

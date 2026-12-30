@@ -259,9 +259,13 @@ class HTTPProviderAdapter:
                         ) from None
 
                     if current_event == "token":
-                        deadline = None
-                        emitted = True
-                        yield ProviderChunk(text=str(payload["text"]))
+                        text = str(payload["text"])
+                        if text:
+                            # Only visible output stops the first-token clock.
+                            # Empty keepalives must not permit an endless stall.
+                            deadline = None
+                            emitted = True
+                        yield ProviderChunk(text=text)
                     elif current_event == "done":
                         deadline = None
                         yield ProviderChunk(
