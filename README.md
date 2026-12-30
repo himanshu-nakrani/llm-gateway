@@ -158,12 +158,15 @@ The quickstart uses the seeded `faq-public` policy. Its synthetic endpoints are 
 python3 -m venv .venv
 .venv/bin/pip install -e '.[test]'
 cp .env.example .env
-# Edit DATABASE_URL and REDIS_URL for your local services.
+# Edit DATABASE_URL, REDIS_URL, GATEWAY_GENERATE_KEY, and GATEWAY_ADMIN_KEY.
+set -a; source .env; set +a
 .venv/bin/python -m gateway.bootstrap
 .venv/bin/uvicorn gateway.api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 `gateway.bootstrap` explicitly runs startup migration/seed work and shuts down. It is optional when `AUTO_MIGRATE=true` and `SEED_DEMO_DATA=true`, because application startup performs the same idempotent work.
+
+The `source` step is required for credential overrides: the seeder reads `GATEWAY_GENERATE_KEY` and `GATEWAY_ADMIN_KEY` directly from `os.environ`. Export them before **every** process that can seed, including `gateway.bootstrap` and `uvicorn` when `SEED_DEMO_DATA=true`. Without that export, the seeder uses its public development defaults even if different values are present in `.env`.
 
 The root `.env.example` sets `QUOTA_ENABLED=false` for an isolated machine without Redis. The application default is `true`; quota-store failures then fail closed. Cache and health failures do not bypass policy eligibility or Postgres accounting.
 
@@ -199,14 +202,14 @@ The simulator supports deterministic output, pre-token latency, chunk delays, ti
 
 ## Configuration
 
-Settings are read from environment variables and the root `.env` file.
+Most `Settings` fields are read by Pydantic from process environment variables and the root `.env` file. The two gateway-key exceptions are read directly from `os.environ` by `gateway.services.seed`; exporting them with `set -a; source .env; set +a` is therefore required before local seeding. Compose passes them through the gateway container's `environment:` configuration.
 
 | Variable | Default or development value | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgresql+asyncpg://gateway:gateway@localhost:5432/llm_gateway_dev` | Async Postgres connection |
 | `REDIS_URL` | `redis://localhost:6379/0` | Cache, health, and quota connection |
-| `GATEWAY_GENERATE_KEY` | Development-only value in `.env.example` | Seeds the local generate credential; override outside local development |
-| `GATEWAY_ADMIN_KEY` | Different development-only value | Seeds the local admin credential; must differ from the generate key |
+| `GATEWAY_GENERATE_KEY` | Development-only value in `.env.example` | Generate credential seed; export before seeding rather than relying on `.env` alone |
+| `GATEWAY_ADMIN_KEY` | Different development-only value | Admin credential seed; export before seeding and keep distinct from the generate key |
 | `SIMULATOR_ENABLED` | `true` | Enables the in-process simulator when no HTTP simulator URL is set |
 | `SIMULATOR_BASE_URL` | Unset | Selects the HTTP provider adapter for the standalone simulator |
 | `QUOTA_ENABLED` | `true`; `false` in `.env.example` | Enables fail-closed Redis quota enforcement |
