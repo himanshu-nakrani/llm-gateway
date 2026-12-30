@@ -60,11 +60,12 @@ from gateway.contracts import (
     Usage,
 )
 from gateway.domain import (
-    estimate_input_tokens,
+    classify_server_data,
     evaluate_eligibility,
     rank_eligible,
     request_fingerprint,
     resolve_data_class,
+    resolve_task_type,
 )
 from gateway.models import Attempt, Request, Reservation as ReservationRow, utcnow
 from gateway.security import AuthContext, AuthenticationError, Authenticator, bearer_token, hash_gateway_key
@@ -304,8 +305,10 @@ class GatewayService:
         policy = await self.store.resolve_policy(payload.policy, request_id)
         if policy is None:
             raise APIError(404, "not_found", "unknown policy")
-        task_type = payload.task_type or policy.document.task_type
-        data_class = resolve_data_class(auth.data_class, payload.data_class_hint)
+        task_type = resolve_task_type(payload, policy)
+        data_class = resolve_data_class(
+            classify_server_data(payload.input, auth.data_class), payload.data_class_hint
+        )
         decision = _new_decision(policy, task_type, data_class)
         try:
             row, created = await self.store.get_or_create_request(
@@ -417,7 +420,7 @@ class GatewayService:
             state.payload,
             state.policy,
             list(facts.values()),
-            state.auth.data_class,
+            classify_server_data(state.payload.input, state.auth.data_class),
         )
         state.decision["task_type"] = state.eligibility.task_type
         state.decision["data_class"] = state.eligibility.data_class.value
@@ -459,6 +462,20 @@ class GatewayService:
         view = getattr(self.cache, "for_tenant", None)
         return view(tenant_id) if callable(view) else self.cache
 
+    async def _write_cache(self, state: _RequestState, entry: CacheEntry) -> None:
+        if state.fingerprint is None:
+            return
+        try:
+            await self._cache_view(state.auth.tenant_id).set(
+                state.fingerprint,
+                entry,
+                state.policy.document.cache.ttl_seconds,
+            )
+        except Exception:
+            # Cache writes are an optimization; a successful provider response
+            # must not be turned into a failure by Redis unavailability.
+            return None
+
     async def _route(self, state: _RequestState) -> CacheEntry | None:
         assert state.eligibility is not None
         document = state.policy.document
@@ -483,18 +500,23 @@ class GatewayService:
                 data_class=state.eligibility.data_class,
                 eligible_endpoint_ids=eligible_ids,
             )
-            candidate = await self._cache_view(state.auth.tenant_id).get(state.fingerprint)
-            if (
-                candidate is not None
-                and candidate.tenant_id == state.auth.tenant_id
-                and candidate.request_hash == state.fingerprint
-                and candidate.data_version == document.cache.data_version
-                and candidate.endpoint_id in eligible_ids
-            ):
-                cache_entry = candidate
-                state.cache_status, state.cache_reason = "hit", None
+            try:
+                candidate = await self._cache_view(state.auth.tenant_id).get(state.fingerprint)
+            except Exception:
+                candidate = None
+                state.cache_status, state.cache_reason = "bypassed", "cache_unavailable"
             else:
-                state.cache_status, state.cache_reason = "miss", None
+                if (
+                    candidate is not None
+                    and candidate.tenant_id == state.auth.tenant_id
+                    and candidate.request_hash == state.fingerprint
+                    and candidate.data_version == document.cache.data_version
+                    and candidate.endpoint_id in eligible_ids
+                ):
+                    cache_entry = candidate
+                    state.cache_status, state.cache_reason = "hit", None
+                else:
+                    state.cache_status, state.cache_reason = "miss", None
 
         await self.store.update_request(
             request_id=state.request_id,
@@ -579,6 +601,13 @@ class GatewayService:
         )
 
     async def _begin_attempt(self, state: _RequestState) -> _AttemptContext | None:
+        if self._remaining_ms(state) <= 0:
+            raise APIError(
+                503,
+                "no_eligible_endpoint_available",
+                "first-token deadline exceeded before dispatch",
+                reasons=[{"endpoint": state.selected.endpoint.id if state.selected else "", "reason": "deadline_exceeded"}],
+            )
         fact = state.selected
         if fact is None or fact.price is None:
             raise APIError(503, "no_eligible_endpoint_available", "no route is available")
@@ -977,11 +1006,7 @@ class GatewayService:
                     data_version=state.policy.document.cache.data_version,
                     finish_reason=result.finish_reason,
                 )
-                await self._cache_view(state.auth.tenant_id).set(
-                    state.fingerprint,
-                    entry,
-                    state.policy.document.cache.ttl_seconds,
-                )
+                await self._write_cache(state, entry)
             return result
 
     async def generate(
@@ -1152,8 +1177,8 @@ class GatewayService:
                         and state.cache_status == "miss"
                         and usage is not None
                     ):
-                        await self._cache_view(state.auth.tenant_id).set(
-                            state.fingerprint,
+                        await self._write_cache(
+                            state,
                             CacheEntry(
                                 tenant_id=state.auth.tenant_id,
                                 endpoint_id=attempt.fact.endpoint.id,
@@ -1163,7 +1188,6 @@ class GatewayService:
                                 data_version=state.policy.document.cache.data_version,
                                 finish_reason=finish_reason,
                             ),
-                            state.policy.document.cache.ttl_seconds,
                         )
                     yield self._sse(
                         state,

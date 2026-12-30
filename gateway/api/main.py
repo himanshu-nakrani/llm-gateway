@@ -53,7 +53,9 @@ def create_app(service: Any | None = None, authenticator: Authenticator | None =
 
     @app.middleware("http")
     async def correlation_middleware(request: Request, call_next: Any) -> Any:
-        request.state.correlation_id = request.headers.get("X-Correlation-ID") or f"corr_{uuid4().hex}"
+        # Correlation IDs identify one admission and are unique in Postgres;
+        # never let a reused client header collapse two distinct requests.
+        request.state.correlation_id = f"corr_{uuid4().hex}"
         request.state.trace_id = request.headers.get("X-Trace-ID") or f"trace_{uuid4().hex}"
         response = await call_next(request)
         response.headers["X-Correlation-ID"] = request.state.correlation_id
@@ -88,9 +90,18 @@ def create_app(service: Any | None = None, authenticator: Authenticator | None =
             {"location": list(error["loc"]), "reason": error["type"]}
             for error in exc.errors()
         ]
+        unprocessable = any(
+            "response_schema" in error["loc"] or "tools" in error["loc"]
+            for error in exc.errors()
+        )
         return JSONResponse(
-            status_code=400,
-            content=_error_payload(request, "invalid_request", "request validation failed", reasons),
+            status_code=422 if unprocessable else 400,
+            content=_error_payload(
+                request,
+                "unprocessable" if unprocessable else "invalid_request",
+                "schema or tool validation failed" if unprocessable else "request validation failed",
+                reasons,
+            ),
         )
 
     @app.exception_handler(BudgetExceeded)

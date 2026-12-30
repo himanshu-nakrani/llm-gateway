@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -75,6 +76,7 @@ async def make_harness(
     scenarios: dict[str, SimulatorScenario] | None = None,
     *,
     provider: Any | None = None,
+    cache: Any | None = None,
 ) -> AsyncIterator[Harness]:
     assert TEST_DATABASE_URL is not None
     engine = create_engine(TEST_DATABASE_URL)
@@ -99,7 +101,7 @@ async def make_harness(
     service = GatewayService(
         store=store,
         ledger=PostgresLedger(sessions),
-        cache=InMemoryCacheStore(),
+        cache=cache or InMemoryCacheStore(),
         provider=provider,
         settings=settings,
         health=InMemoryHealthStore(),
@@ -446,3 +448,91 @@ async def test_operator_elevation_is_explicit_and_audited(harness: Harness) -> N
     async with harness.sessions() as session:
         audits = list((await session.scalars(select(AuditEvent))).all())
         assert any(item.action == "operator.elevate" for item in audits)
+
+
+@pytest.mark.asyncio
+async def test_schema_and_tool_validation_use_unprocessable(harness: Harness) -> None:
+    async with harness.client() as client:
+        invalid_schema = await post_generate(
+            client, body(response_schema={"type": "not-a-real-type"}), "bad-schema"
+        )
+        assert invalid_schema.status_code == 422
+        assert invalid_schema.json()["error"]["code"] == "unprocessable"
+        duplicate_tools = await post_generate(
+            client,
+            body(tools=[{"name": "lookup", "parameters": {}}, {"name": "lookup", "parameters": {}}]),
+            "bad-tools",
+        )
+        assert duplicate_tools.status_code == 422
+        assert duplicate_tools.json()["error"]["code"] == "unprocessable"
+        unknown_field = await post_generate(client, body(unexpected=True), "bad-field")
+        assert unknown_field.status_code == 400
+        assert unknown_field.json()["error"]["code"] == "invalid_request"
+
+
+@pytest.mark.asyncio
+async def test_server_classification_and_unknown_task_fallback(harness: Harness) -> None:
+    async with harness.client() as client:
+        customer = await post_generate(
+            client, body(input="Contact customer@example.com about account 123", data_class_hint="public"),
+            "server-customer",
+        )
+        assert customer.status_code == 200, customer.text
+        assert customer.json()["decision"]["data_class"] == "customer"
+        assert customer.json()["route"]["endpoint"] == "strong-b"
+        unknown = await post_generate(client, body(task_type="not-approved"), "unknown-task")
+        assert unknown.status_code == 200, unknown.text
+        assert unknown.json()["decision"]["task_type"] == "general"
+
+
+@pytest.mark.asyncio
+async def test_reused_correlation_header_does_not_collide(harness: Harness) -> None:
+    async with harness.client() as client:
+        first = await client.post(
+            "/v1/generate",
+            json=body(),
+            headers={**headers(GENERATE_KEY, "correlation-1"), "X-Correlation-ID": "client-fixed"},
+        )
+        second = await client.post(
+            "/v1/generate",
+            json=body(),
+            headers={**headers(GENERATE_KEY, "correlation-2"), "X-Correlation-ID": "client-fixed"},
+        )
+        assert first.status_code == second.status_code == 200
+        assert first.json()["correlation_id"] != second.json()["correlation_id"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_idempotency_has_one_dispatch_and_loaded_replay() -> None:
+    provider = CountingAdapter(SimulatorAdapter())
+    async with make_harness(provider=provider) as harness:
+        async with harness.client() as client:
+            first, second = await asyncio.gather(
+                post_generate(client, body(), "concurrent-key"),
+                post_generate(client, body(), "concurrent-key"),
+            )
+            assert first.status_code == second.status_code == 200, (first.text, second.text)
+            assert first.json()["request_id"] == second.json()["request_id"]
+        assert provider.calls == 1
+        async with harness.sessions() as session:
+            from gateway.models import Attempt, Reservation
+
+            assert len((await session.scalars(select(Attempt))).all()) == 1
+            assert len((await session.scalars(select(Reservation))).all()) == 1
+
+
+class FailingCache:
+    async def get(self, key: str) -> Any:
+        raise ConnectionError("cache unavailable")
+
+    async def set(self, key: str, entry: Any, ttl_seconds: int) -> None:
+        raise ConnectionError("cache unavailable")
+
+
+@pytest.mark.asyncio
+async def test_cache_outage_does_not_fail_paid_generation() -> None:
+    async with make_harness(cache=FailingCache()) as harness:
+        async with harness.client() as client:
+            response = await post_generate(client, body(), "cache-outage")
+            assert response.status_code == 200, response.text
+            assert response.json()["cache"] == {"status": "bypassed", "reason": "cache_unavailable"}

@@ -6,12 +6,15 @@ always Decimal; API serializers convert it to strings at the boundary.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from typing import Any, AsyncIterator, Mapping, Protocol, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class DataClass(str, Enum):
@@ -35,6 +38,19 @@ def effective_data_class(server: DataClass, hint: DataClass | None) -> DataClass
     return hint if DATA_CLASS_RANK[hint] > DATA_CLASS_RANK[server] else server
 
 
+def _validate_schema(value: dict[str, Any], field_name: str) -> None:
+    try:
+        encoded = json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be JSON serializable") from exc
+    if len(encoded.encode("utf-8")) > 100_000:
+        raise ValueError(f"{field_name} exceeds the 100000-byte limit")
+    try:
+        Draft202012Validator.check_schema(value)
+    except SchemaError as exc:
+        raise ValueError(f"{field_name} is not a valid JSON Schema") from exc
+
+
 class ToolSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -42,6 +58,14 @@ class ToolSpec(BaseModel):
     description: str | None = None
     parameters: dict[str, Any] = Field(default_factory=dict)
     side_effect: bool = False
+
+    @field_validator("parameters")
+    @classmethod
+    def validate_parameters(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _validate_schema(value, "tool parameters")
+        if value.get("type") not in (None, "object"):
+            raise ValueError("tool parameters must be an object JSON Schema")
+        return value
 
 
 class GenerateRequest(BaseModel):
@@ -53,12 +77,29 @@ class GenerateRequest(BaseModel):
     first_token_ms: int = Field(default=1500, ge=1, le=120_000)
     stream: bool = False
     data_class_hint: DataClass | None = None
-    tools: list[ToolSpec] = Field(default_factory=list)
+    tools: list[ToolSpec] = Field(default_factory=list, max_length=32)
     response_schema: dict[str, Any] | None = None
     task_type: str | None = Field(default=None, max_length=64)
     region: str | None = Field(default=None, max_length=64)
     temperature: float = Field(default=0, ge=0, le=2)
     seed: int | None = None
+
+    @field_validator("response_schema")
+    @classmethod
+    def validate_response_schema(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if value is not None:
+            _validate_schema(value, "response_schema")
+        return value
+
+    @field_validator("tools")
+    @classmethod
+    def validate_tool_names(cls, value: list[ToolSpec]) -> list[ToolSpec]:
+        names = [tool.name for tool in value]
+        if len(names) != len(set(names)):
+            raise ValueError("tool names must be unique")
+        return value
 
 
 class CachePolicy(BaseModel):

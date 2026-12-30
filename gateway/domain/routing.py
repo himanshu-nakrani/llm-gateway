@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -28,6 +29,23 @@ def resolve_data_class(server_data_class: DataClass, hint: DataClass | None) -> 
     return effective_data_class(server_data_class, hint)
 
 
+def resolve_task_type(request: GenerateRequest, policy: ResolvedPolicy) -> str:
+    """Resolve declared intent only to task types approved by the policy."""
+
+    document = policy.document
+    floors = document.quality_floors
+    declared = request.task_type
+    if declared is not None:
+        if declared in floors or declared == document.task_type:
+            return declared
+        return "general" if "general" in floors else document.task_type
+    if document.task_type in floors or not floors:
+        return document.task_type
+    if policy.name.startswith("faq-") and "faq" in floors:
+        return "faq"
+    return "general" if "general" in floors else document.task_type
+
+
 def estimate_input_tokens(text: str) -> int:
     """Estimate tokens deterministically from UTF-8 bytes, rounding up.
 
@@ -40,6 +58,22 @@ def estimate_input_tokens(text: str) -> int:
     return (len(text.encode("utf-8")) + 3) // 4
 
 
+def estimate_request_input_tokens(request: GenerateRequest) -> int:
+    """Include validated tool and schema complexity in context accounting."""
+
+    total = estimate_input_tokens(request.input)
+    for tool in request.tools:
+        total += estimate_input_tokens(tool.name)
+        total += estimate_input_tokens(
+            json.dumps(tool.parameters, sort_keys=True, separators=(",", ":"))
+        )
+    if request.response_schema is not None:
+        total += estimate_input_tokens(
+            json.dumps(request.response_schema, sort_keys=True, separators=(",", ":"))
+        )
+    return total
+
+
 def _region_allowed(
     request: GenerateRequest, policy: ResolvedPolicy, facts: EndpointFacts
 ) -> bool:
@@ -47,9 +81,11 @@ def _region_allowed(
     policy_regions = set(policy.document.allowed_regions)
 
     if request.region is not None:
-        if request.region not in endpoint_regions:
+        if endpoint_regions and request.region not in endpoint_regions:
             return False
-        return not policy_regions or request.region in policy_regions
+        if policy_regions and request.region not in policy_regions:
+            return False
+        return True
 
     # With no requested region, an endpoint must have at least one region the
     # policy permits. Empty endpoint/policy region lists impose no restriction
@@ -67,8 +103,8 @@ def evaluate_eligibility(
 
     document = policy.document
     data_class = resolve_data_class(server_data_class, request.data_class_hint)
-    input_tokens = estimate_input_tokens(request.input)
-    task_type = request.task_type or document.task_type
+    input_tokens = estimate_request_input_tokens(request)
+    task_type = resolve_task_type(request, policy)
     eligible: list[EndpointFacts] = []
     excluded: list[Exclusion] = []
 
@@ -256,7 +292,9 @@ def rank_eligible(
 
 __all__ = [
     "estimate_input_tokens",
+    "estimate_request_input_tokens",
     "evaluate_eligibility",
     "rank_eligible",
     "resolve_data_class",
+    "resolve_task_type",
 ]

@@ -449,10 +449,12 @@ class PostgresStore:
                     )
                 )
                 existing = await session.scalar(
-                    select(Request).where(
+                    select(Request)
+                    .where(
                         Request.tenant_id == tenant_id,
                         Request.idempotency_key == idempotency_key,
                     )
+                    .options(*_request_load_options())
                 )
                 if existing is not None:
                     if existing.request_hash != request_hash:
