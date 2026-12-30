@@ -129,11 +129,20 @@ class AggregateView(APIModel):
     errors: int = 0
     cache_hits: int = 0
     cache_misses: int = 0
+    cache_bypassed: int = 0
+    cache_not_attempted: int = 0
     spend_usd: str = "0"
+    held_usd: str = "0"
+    ttft_avg_ms: float | None = None
     p50_ttft_ms: float | None = None
     p95_ttft_ms: float | None = None
+    latency_avg_ms: float | None = None
     p50_latency_ms: float | None = None
     p95_latency_ms: float | None = None
+
+
+class AggregateListResponse(APIModel):
+    aggregates: list[AggregateView]
 
 
 class ErrorDetail(APIModel):

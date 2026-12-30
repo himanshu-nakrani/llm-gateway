@@ -4,8 +4,15 @@ CREATE TABLE tenant (
     id VARCHAR(64) PRIMARY KEY,
     name VARCHAR(200) NOT NULL,
     status VARCHAR(32) NOT NULL DEFAULT 'active',
+    default_data_class VARCHAR(16) NOT NULL DEFAULT 'customer',
+    access_scope VARCHAR(128) NOT NULL DEFAULT 'default',
+    quota_per_minute INTEGER NOT NULL DEFAULT 60,
+    logging_enabled BOOLEAN NOT NULL DEFAULT false,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_tenant_valid_default_data_class CHECK (
+        default_data_class IN ('public', 'customer', 'regulated')
+    )
 );
 
 CREATE TABLE gateway_key (
@@ -91,6 +98,9 @@ CREATE TABLE request (
     cache_status VARCHAR(32) NOT NULL DEFAULT 'not_attempted',
     cache_reason VARCHAR(128),
     correlation_id VARCHAR(64) NOT NULL UNIQUE,
+    trace_id VARCHAR(64),
+    decision_document JSONB NOT NULL DEFAULT '{}'::jsonb,
+    response_body TEXT,
     selected_endpoint_id VARCHAR(128) REFERENCES endpoint(id),
     failure_code VARCHAR(64),
     completed_at TIMESTAMPTZ,

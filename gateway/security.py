@@ -26,6 +26,7 @@ class AuthContext:
     access_scope: str = "default"
     data_class: DataClass = DataClass.CUSTOMER
     quota_per_minute: int = 60
+    logging_enabled: bool = False
 
     def require(self, scope: str) -> None:
         if scope not in self.scopes:

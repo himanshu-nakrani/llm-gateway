@@ -34,8 +34,8 @@ from gateway.models import (
     utcnow,
 )
 
-_DEV_ONLY_GENERATE_DEFAULT = "DEV-ONLY-generate-change-me"
-_DEV_ONLY_ADMIN_DEFAULT = "DEV-ONLY-admin-change-me"
+_DEV_ONLY_GENERATE_DEFAULT = "dev-generate-key-0123456789abcdef0123456789abcdef"
+_DEV_ONLY_ADMIN_DEFAULT = "dev-admin-key-0123456789abcdef0123456789abcdef"
 
 TENANT_ID = "tenant-dev"
 CUSTOMER_TENANT_ID = "tenant-dev-customer"
@@ -104,11 +104,23 @@ async def seed_database(bind: AsyncEngine | SessionFactory) -> None:
 
     async with sessions.begin() as session:
         for values in (
-            {"id": TENANT_ID, "name": "Development tenant", "status": "active"},
+            {
+                "id": TENANT_ID,
+                "name": "Development tenant",
+                "status": "active",
+                "default_data_class": "public",
+                "access_scope": "default",
+                "quota_per_minute": 60,
+                "logging_enabled": False,
+            },
             {
                 "id": CUSTOMER_TENANT_ID,
                 "name": "Development customer tenant",
                 "status": "active",
+                "default_data_class": "customer",
+                "access_scope": "default",
+                "quota_per_minute": 60,
+                "logging_enabled": False,
             },
         ):
             await _insert_ignore(session, Tenant, values)

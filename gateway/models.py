@@ -83,10 +83,28 @@ class TimestampMixin:
 
 class Tenant(TimestampMixin, Base):
     __tablename__ = "tenant"
+    __table_args__ = (
+        CheckConstraint(
+            "default_data_class IN ('public', 'customer', 'regulated')",
+            name="valid_default_data_class",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="active", server_default="active")
+    default_data_class: Mapped[str] = mapped_column(
+        String(16), default="customer", server_default="customer", nullable=False
+    )
+    access_scope: Mapped[str] = mapped_column(
+        String(128), default="default", server_default="default", nullable=False
+    )
+    quota_per_minute: Mapped[int] = mapped_column(
+        Integer, default=60, server_default="60", nullable=False
+    )
+    logging_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
 
     gateway_keys: Mapped[list[GatewayKey]] = relationship(back_populates="tenant")
     budgets: Mapped[list[Budget]] = relationship(back_populates="tenant")
@@ -224,6 +242,15 @@ class Request(TimestampMixin, Base):
     )
     cache_reason: Mapped[str | None] = mapped_column(String(128))
     correlation_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    trace_id: Mapped[str | None] = mapped_column(String(64))
+    # The stored decision is the inspector's source of truth; it is never
+    # recomputed from current policy or endpoint state.
+    decision_document: Mapped[dict[str, Any]] = mapped_column(
+        json_type(), default=dict, server_default="{}", nullable=False
+    )
+    # Bodies are absent by default.  The service sets this only for
+    # idempotent replay or an explicit tenant logging opt-in.
+    response_body: Mapped[str | None] = mapped_column(Text)
     selected_endpoint_id: Mapped[str | None] = mapped_column(ForeignKey("endpoint.id"))
     failure_code: Mapped[str | None] = mapped_column(String(64))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

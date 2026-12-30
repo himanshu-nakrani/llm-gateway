@@ -25,7 +25,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -59,6 +59,14 @@ _UNSET = object()
 
 class IdempotencyConflict(ValueError):
     """The same tenant/idempotency key was used for a different request body."""
+
+
+class RevisionConflict(ValueError):
+    """An editor attempted to publish from a stale policy revision."""
+
+
+class PolicyNotFound(LookupError):
+    """A policy or requested activation revision does not exist."""
 
 
 def policy_cohort_bucket(request_id: str) -> int:
@@ -237,6 +245,166 @@ class PostgresStore:
                 return None
             return row
 
+    async def list_policies(self) -> list[RoutePolicy]:
+        """Return every immutable revision for the admin revision/diff view."""
+
+        async with self._sessions() as session:
+            rows = await session.scalars(
+                select(RoutePolicy).order_by(RoutePolicy.name, RoutePolicy.revision.desc())
+            )
+            return list(rows.all())
+
+    async def publish_policy(
+        self,
+        *,
+        name: str,
+        document: PolicyDocument,
+        base_revision: int,
+        cohort_percent: int | None,
+        activate_revision: int | None,
+        actor_id: str,
+    ) -> RoutePolicy:
+        """Create an immutable revision and explicitly change deployment state.
+
+        Saving a draft does not activate it.  A cohort percentage publishes the
+        new revision beside the current one; 100% or activate_revision performs
+        a full activation.  The latest-revision check is the optimistic lock.
+        """
+
+        if cohort_percent is not None and not 0 <= cohort_percent <= 100:
+            raise ValueError("cohort_percent must be between 0 and 100")
+        if cohort_percent is not None and activate_revision is not None:
+            raise ValueError("cohort_percent and activate_revision are mutually exclusive")
+
+        async with self._sessions.begin() as session:
+            await session.execute(
+                select(func.pg_advisory_xact_lock(func.hashtext(name)))
+            )
+            rows = list(
+                (
+                    await session.scalars(
+                        select(RoutePolicy)
+                        .where(RoutePolicy.name == name)
+                        .order_by(RoutePolicy.revision.desc())
+                    )
+                ).all()
+            )
+            latest = rows[0].revision if rows else 0
+            if latest != base_revision:
+                raise RevisionConflict(
+                    f"base_revision {base_revision} is stale; latest is {latest}"
+                )
+
+            revision = latest + 1
+            new_row = RoutePolicy(
+                name=name,
+                revision=revision,
+                document=document.model_dump(mode="json"),
+                cohort_percent=0,
+                is_current=False,
+                created_by=actor_id,
+            )
+            session.add(new_row)
+            await session.flush()
+
+            should_activate = (
+                not rows or activate_revision is not None or cohort_percent == 100
+            )
+            active_revision = activate_revision or revision
+            if should_activate:
+                target = (
+                    new_row
+                    if active_revision == revision
+                    else await session.get(RoutePolicy, (name, active_revision))
+                )
+                if target is None:
+                    raise PolicyNotFound(f"policy revision {active_revision} was not found")
+                # Clear the old current/cohort state before setting the new
+                # current row because Postgres enforces one current per name.
+                for candidate in (*rows, new_row):
+                    candidate.is_current = False
+                    candidate.cohort_percent = 0
+                await session.flush()
+                target.is_current = True
+                target.cohort_percent = 100
+            else:
+                if cohort_percent is not None:
+                    new_row.cohort_percent = cohort_percent
+                active_revision = next(
+                    (row.revision for row in rows if row.is_current), None
+                )
+
+            session.add(
+                AuditEvent(
+                    tenant_id=None,
+                    actor_id=actor_id,
+                    action="policy.publish",
+                    resource_type="policy",
+                    resource_id=name,
+                    payload={
+                        "base_revision": base_revision,
+                        "revision": revision,
+                        "cohort_percent": cohort_percent,
+                        "activate_revision": activate_revision,
+                        "active_revision": active_revision,
+                    },
+                )
+            )
+            await session.flush()
+            return new_row
+
+    async def rollback_policy(
+        self,
+        *,
+        name: str,
+        activate_revision: int,
+        base_revision: int | None,
+        actor_id: str,
+    ) -> RoutePolicy:
+        """Restore a revision for new requests without rewriting history."""
+
+        async with self._sessions.begin() as session:
+            await session.execute(
+                select(func.pg_advisory_xact_lock(func.hashtext(name)))
+            )
+            rows = list(
+                (
+                    await session.scalars(
+                        select(RoutePolicy)
+                        .where(RoutePolicy.name == name)
+                        .order_by(RoutePolicy.revision.desc())
+                    )
+                ).all()
+            )
+            current = next((row for row in rows if row.is_current), None)
+            if base_revision is not None and (
+                current is None or current.revision != base_revision
+            ):
+                raise RevisionConflict("policy current revision changed during editing")
+            target = await session.get(RoutePolicy, (name, activate_revision))
+            if target is None:
+                raise PolicyNotFound(f"policy revision {activate_revision} was not found")
+            for row in rows:
+                row.is_current = False
+                row.cohort_percent = 0
+            await session.flush()
+            target.is_current = True
+            target.cohort_percent = 100
+            session.add(
+                AuditEvent(
+                    actor_id=actor_id,
+                    action="policy.rollback",
+                    resource_type="policy",
+                    resource_id=name,
+                    payload={
+                        "base_revision": base_revision,
+                        "activate_revision": activate_revision,
+                    },
+                )
+            )
+            await session.flush()
+            return target
+
     async def get_budget(self, tenant_id: str, period: str) -> Budget | None:
         async with self._sessions() as session:
             return await session.get(Budget, (tenant_id, period))
@@ -253,6 +421,9 @@ class PostgresStore:
         idempotency_key: str | None,
         request_hash: str | None,
         correlation_id: str,
+        trace_id: str | None = None,
+        decision_document: Mapping[str, Any] | None = None,
+        response_body: str | None = None,
         status: str = "pending",
         cache_status: str = "not_attempted",
         cache_reason: str | None = None,
@@ -300,6 +471,9 @@ class PostgresStore:
                 idempotency_key=idempotency_key,
                 request_hash=request_hash,
                 correlation_id=correlation_id,
+                trace_id=trace_id,
+                decision_document=dict(decision_document or {}),
+                response_body=response_body,
                 cache_status=cache_status,
                 cache_reason=cache_reason,
             )
@@ -330,6 +504,16 @@ class PostgresStore:
                 .options(*_request_load_options())
             )
 
+    async def get_request_for_operator(self, request_id: str) -> Request | None:
+        """Unscoped lookup used only after explicit admin elevation is authorized."""
+
+        async with self._sessions() as session:
+            return await session.scalar(
+                select(Request)
+                .where(Request.id == request_id)
+                .options(*_request_load_options())
+            )
+
     async def update_request(
         self,
         *,
@@ -341,6 +525,8 @@ class PostgresStore:
         selected_endpoint_id: str | None | object = _UNSET,
         failure_code: str | None | object = _UNSET,
         completed_at: datetime | None | object = _UNSET,
+        decision_document: Mapping[str, Any] | None | object = _UNSET,
+        response_body: str | None | object = _UNSET,
     ) -> Request | None:
         """Update mutable request state only when the tenant owns the request."""
 
@@ -364,6 +550,32 @@ class PostgresStore:
                 row.failure_code = failure_code  # type: ignore[assignment]
             if completed_at is not _UNSET:
                 row.completed_at = completed_at  # type: ignore[assignment]
+            if decision_document is not _UNSET:
+                document = dict(decision_document or {})  # type: ignore[arg-type]
+                row.decision_document = document
+                # The JSON snapshot and its relational projection change in
+                # one transaction; historical phases remain in event_outbox.
+                await session.execute(
+                    delete(DecisionExclusion).where(
+                        DecisionExclusion.request_id == request_id
+                    )
+                )
+                for item in document.get("excluded", []):
+                    if not isinstance(item, Mapping):
+                        continue
+                    endpoint_id = str(item.get("endpoint", item.get("endpoint_id", "")))
+                    if not endpoint_id:
+                        continue
+                    session.add(
+                        DecisionExclusion(
+                            request_id=request_id,
+                            endpoint_id=endpoint_id,
+                            reason_code=str(item.get("reason", item.get("reason_code", ""))),
+                            phase=str(item.get("phase", "eligibility")),
+                        )
+                    )
+            if response_body is not _UNSET:
+                row.response_body = response_body  # type: ignore[assignment]
             await session.flush()
             return row
 
@@ -530,6 +742,8 @@ class PostgresStore:
 
 __all__ = [
     "IdempotencyConflict",
+    "PolicyNotFound",
     "PostgresStore",
+    "RevisionConflict",
     "policy_cohort_bucket",
 ]
