@@ -190,6 +190,27 @@ def _usage_view(document: Mapping[str, Any] | None) -> UsageView | None:
     )
 
 
+def _usage_totals(row: Request) -> dict[str, Any]:
+    attempts = list(row.attempts)
+    reservations = [attempt.reservation for attempt in attempts if attempt.reservation is not None]
+    settled_values = [item.settled_usd for item in reservations if item.state == "settled"]
+    voided = any(item.state == "voided" for item in reservations)
+    inputs = [attempt.input_tokens for attempt in attempts if attempt.input_tokens is not None]
+    outputs = [attempt.output_tokens for attempt in attempts if attempt.output_tokens is not None]
+    return {
+        "reserved": sum((item.reserved_usd for item in reservations), _ZERO),
+        "settled": (
+            sum(settled_values, _ZERO)
+            if settled_values
+            else _ZERO
+            if voided
+            else None
+        ),
+        "input": sum(inputs) if inputs else None,
+        "output": sum(outputs) if outputs else None,
+    }
+
+
 @dataclass
 class _RequestState:
     auth: AuthContext
@@ -774,14 +795,81 @@ class GatewayService:
             attempt.health_recorded = True
             await self.health.release_probe(attempt.fact.endpoint.id)
 
+    def _refresh_usage(self, state: _RequestState, row: Request) -> None:
+        totals = _usage_totals(row)
+        state.reserved_total = totals["reserved"]
+        state.settled_total = totals["settled"]
+        state.input_total = totals["input"]
+        state.output_total = totals["output"]
+
     async def _cancel_attempt(
         self, state: _RequestState, attempt: _AttemptContext, *, visible: bool
     ) -> None:
         if state.finalized:
             await self._release_abandoned_probe(attempt)
             return
+        await self._release_abandoned_probe(attempt)
+        row = await self.store.get_request(state.request_id, tenant_id=state.auth.tenant_id)
+        if row is not None:
+            self._refresh_usage(state, row)
+        persisted = next(
+            (item for item in row.attempts if item.id == attempt.attempt_id),
+            None,
+        ) if row is not None else None
+
+        if persisted is not None and persisted.outcome not in {"pending", "reserved", "dispatched"}:
+            # The database already has a terminal provider outcome.  Preserve
+            # it and only finish the request metadata from the captured output.
+            attempt.outcome = persisted.outcome
+            attempt.outcome_recorded = True
+            status = (
+                "succeeded"
+                if persisted.outcome in {"succeeded", "completed_usage_unknown"}
+                else "interrupted"
+                if persisted.outcome == "interrupted"
+                else "failed"
+            )
+            state.terminal_code = persisted.failure_code
+            await self._complete(
+                state,
+                status,
+                output="".join(state.output_parts),
+                failure_code=persisted.failure_code,
+            )
+            return
+
+        if persisted is not None and persisted.reservation is not None:
+            # Reservation or settlement may have committed just before
+            # cancellation.  Never rewrite that accounting as a zero-charge
+            # cancellation; make the uncertainty explicit for reconciliation.
+            await self.store.record_attempt(
+                attempt_id=attempt.attempt_id,
+                request_id=state.request_id,
+                ordinal=attempt.ordinal,
+                endpoint_id=attempt.fact.endpoint.id,
+                outcome="reconciliation_required",
+                failure_code="reconciliation_required",
+                input_tokens=persisted.input_tokens,
+                output_tokens=persisted.output_tokens,
+                cost_usd=persisted.cost_usd,
+            )
+            attempt.outcome = "reconciliation_required"
+            attempt.outcome_recorded = True
+            state.terminal_code = "reconciliation_required"
+            await self._append(
+                state,
+                "attempt.reconciliation_required",
+                {"attempt_id": attempt.attempt_id, "endpoint": attempt.fact.endpoint.id},
+            )
+            await self._complete(
+                state,
+                "interrupted" if visible else "failed",
+                output="".join(state.output_parts),
+                failure_code="reconciliation_required",
+            )
+            return
+
         if attempt.outcome_recorded:
-            await self._release_abandoned_probe(attempt)
             status = (
                 "succeeded"
                 if attempt.outcome in {"succeeded", "completed_usage_unknown"}
@@ -796,33 +884,33 @@ class GatewayService:
                 failure_code=None if status == "succeeded" else attempt.outcome,
             )
             return
-        await self._release_abandoned_probe(attempt)
-        try:
-            await self.store.record_attempt(
-                attempt_id=attempt.attempt_id,
-                request_id=state.request_id,
-                ordinal=attempt.ordinal,
-                endpoint_id=attempt.fact.endpoint.id,
-                outcome="cancelled",
-                latency_ms=int((time.monotonic() - attempt.started) * 1000),
+
+        await self.store.record_attempt(
+            attempt_id=attempt.attempt_id,
+            request_id=state.request_id,
+            ordinal=attempt.ordinal,
+            endpoint_id=attempt.fact.endpoint.id,
+            outcome="cancelled",
+            latency_ms=int((time.monotonic() - attempt.started) * 1000),
+            failure_code="cancelled",
+        )
+        attempt.outcome = "cancelled"
+        attempt.outcome_recorded = True
+        state.terminal_code = "cancelled"
+        await self._append(
+            state,
+            "attempt.cancelled",
+            {"attempt_id": attempt.attempt_id, "endpoint": attempt.fact.endpoint.id},
+        )
+        if visible:
+            await self._complete(
+                state,
+                "interrupted",
+                output="".join(state.output_parts),
                 failure_code="cancelled",
             )
-            await self._append(
-                state,
-                "attempt.cancelled",
-                {"attempt_id": attempt.attempt_id, "endpoint": attempt.fact.endpoint.id},
-            )
-            if visible:
-                await self._complete(
-                    state,
-                    "interrupted",
-                    output="".join(state.output_parts),
-                    failure_code="cancelled",
-                )
-            else:
-                await self._ensure_failed(state, "cancelled")
-        finally:
-            attempt.outcome_recorded = True
+        else:
+            await self._ensure_failed(state, "cancelled")
 
     def _remaining_ms(self, state: _RequestState) -> int:
         return max(0, int((state.deadline - time.monotonic()) * 1000))
@@ -1154,6 +1242,8 @@ class GatewayService:
                     "provider request failed",
                     reasons=[{"endpoint": attempt.fact.endpoint.id, "reason": error.code}],
                 ) from error
+            state.output_parts = [result.text]
+            state.finish_reason = result.finish_reason
             ttft = int((time.monotonic() - attempt.started) * 1000)
             await self._finish_attempt(
                 state,
@@ -1166,8 +1256,6 @@ class GatewayService:
             if self.health is not None:
                 await self.health.record_success(attempt.fact.endpoint.id, ttft)
             attempt.health_recorded = True
-            state.output_parts = [result.text]
-            state.finish_reason = result.finish_reason
             await self._complete(state, "succeeded", output=result.text)
             if (
                 state.fingerprint is not None
@@ -1345,6 +1433,7 @@ class GatewayService:
                             usage = chunk.usage
                         if chunk.finish_reason is not None:
                             finish_reason = chunk.finish_reason
+                            state.finish_reason = finish_reason
                             break
                     if finish_reason is None:
                         raise ProviderFailure(
@@ -1364,7 +1453,6 @@ class GatewayService:
                         await self.health.record_success(attempt.fact.endpoint.id, ttft_ms)
                     attempt.health_recorded = True
                     output = "".join(state.output_parts)
-                    state.finish_reason = finish_reason
                     await self._complete(state, "succeeded", output=output)
                     if (
                         state.fingerprint is not None
@@ -1572,20 +1660,14 @@ class GatewayService:
         )
 
     def _usage_from_attempts(self, row: Request) -> UsageView | None:
-        attempts = list(row.attempts)
-        if not attempts:
+        if not row.attempts:
             return None
-        reservations = [attempt.reservation for attempt in attempts if attempt.reservation is not None]
-        reserved = sum((item.reserved_usd for item in reservations), _ZERO) if reservations else None
-        settled_values = [item.settled_usd for item in reservations if item.state == "settled"]
-        settled = sum(settled_values, _ZERO) if settled_values else None
-        inputs = [attempt.input_tokens for attempt in attempts if attempt.input_tokens is not None]
-        outputs = [attempt.output_tokens for attempt in attempts if attempt.output_tokens is not None]
+        totals = _usage_totals(row)
         return UsageView(
-            input_tokens=sum(inputs) if inputs else None,
-            output_tokens=sum(outputs) if outputs else None,
-            estimated_reserved_usd=_money(reserved),
-            settled_usd=_money(settled),
+            input_tokens=totals["input"],
+            output_tokens=totals["output"],
+            estimated_reserved_usd=_money(totals["reserved"]) if row.attempts else None,
+            settled_usd=_money(totals["settled"]),
         )
 
     def _request_view(self, row: Request) -> RequestView:

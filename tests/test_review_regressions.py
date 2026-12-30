@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -490,6 +491,17 @@ async def test_cancellation_during_health_recording_preserves_provider_outcome()
         assert row.status == "succeeded"
         assert row.attempts[0].outcome == "succeeded"
         assert all(event.event_type != "attempt.cancelled" for event in row.events)
+        replay = await harness.service.generate(
+            auth=direct_auth(),
+            payload=GenerateRequest.model_validate(body()),
+            idempotency_key="cancel-health-record",
+            correlation_id="corr-cancel-health-record-replay",
+            trace_id="trace-cancel-health-record-replay",
+            admission_started=time.monotonic(),
+        )
+        assert replay.status == "succeeded"
+        assert replay.output == row.replay_body
+        assert replay.output
 
 
 class BlockingSecondReservation:
@@ -554,9 +566,17 @@ async def test_cancellation_during_second_reservation_tracks_second_attempt() ->
         ledger.release.set()
         row = await harness.store.get_request_by_idempotency("tenant-dev", "cancel-second-reservation")
         assert row is not None
-        assert [attempt.outcome for attempt in row.attempts] == ["rate_limited", "cancelled"]
+        assert [attempt.outcome for attempt in row.attempts] == [
+            "rate_limited",
+            "reconciliation_required",
+        ]
         assert row.attempts[1].reservation is not None
         assert row.attempts[1].reservation.state == "held"
+        reserved = sum(
+            (attempt.reservation.reserved_usd for attempt in row.attempts if attempt.reservation),
+            Decimal(0),
+        )
+        assert Decimal(row.decision_document["usage"]["estimated_reserved_usd"]) == reserved
         assert provider.strong_calls == 0
 
 
@@ -639,3 +659,91 @@ async def test_empty_token_does_not_stop_first_token_deadline() -> None:
         assert time.monotonic() - started < 0.5
     finally:
         await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stream_cancellation_during_health_preserves_length_replay() -> None:
+    health = BlockingHealth()
+    provider = MetadataStreamAdapter("length")
+    async with make_harness(provider=provider, health=health) as harness:
+        events: list[str] = []
+
+        async def consume() -> None:
+            async for event in harness.service.stream_generate(
+                auth=direct_auth(),
+                payload=GenerateRequest.model_validate(body(stream=True)),
+                idempotency_key="cancel-health-stream",
+                correlation_id="corr-cancel-health-stream",
+                trace_id="trace-cancel-health-stream",
+                admission_started=time.monotonic(),
+            ):
+                events.append(event)
+
+        task = asyncio.create_task(consume())
+        await health.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        health.release.set()
+        row = await harness.store.get_request_by_idempotency("tenant-dev", "cancel-health-stream")
+        assert row is not None and row.status == "succeeded"
+        assert row.attempts[0].outcome == "succeeded"
+        replay_events = [event async for event in harness.service._replay_stream(row)]
+        parsed = sse_events("".join(replay_events))
+        assert parsed[-1][0] == "done"
+        assert parsed[-1][1]["finish_reason"] == "length"
+        assert parsed[-1][1]["usage"] is not None
+
+
+class BlockingSettlement:
+    def __init__(self) -> None:
+        self.delegate: PostgresLedger | None = None
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def reserve(self, **kwargs: Any) -> Any:
+        assert self.delegate is not None
+        return await self.delegate.reserve(**kwargs)
+
+    async def void(self, **kwargs: Any) -> Any:
+        assert self.delegate is not None
+        return await self.delegate.void(**kwargs)
+
+    async def settle(self, **kwargs: Any) -> Any:
+        assert self.delegate is not None
+        result = await self.delegate.settle(**kwargs)
+        self.started.set()
+        await self.release.wait()
+        return result
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_settlement_commit_reconciles_persisted_usage() -> None:
+    ledger = BlockingSettlement()
+    async with make_harness(ledger=ledger) as harness:
+        ledger.delegate = PostgresLedger(harness.sessions)
+        task = asyncio.create_task(
+            harness.service.generate(
+                auth=direct_auth(),
+                payload=GenerateRequest.model_validate(body()),
+                idempotency_key="cancel-after-settlement",
+                correlation_id="corr-cancel-after-settlement",
+                trace_id="trace-cancel-after-settlement",
+                admission_started=time.monotonic(),
+            )
+        )
+        await ledger.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        ledger.release.set()
+        row = await harness.store.get_request_by_idempotency("tenant-dev", "cancel-after-settlement")
+        assert row is not None
+        attempt = row.attempts[0]
+        assert attempt.outcome == "reconciliation_required"
+        assert attempt.reservation is not None
+        assert attempt.reservation.state == "settled"
+        usage = row.decision_document["usage"]
+        assert Decimal(usage["settled_usd"]) == attempt.reservation.settled_usd
+        assert usage["input_tokens"] == attempt.input_tokens
+        assert usage["output_tokens"] == attempt.output_tokens
