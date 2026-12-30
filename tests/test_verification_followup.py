@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -577,6 +578,105 @@ async def test_lost_probe_acquire_response_is_released() -> None:
         assert row is not None
         assert row.attempts[0].reservation is not None
         assert row.attempts[0].reservation.state == "held"
+        assert provider.calls == 0
+
+
+class DeadlineHealth:
+    def __init__(self, clock: Clock, advance_seconds: float) -> None:
+        self.clock = clock
+        self.advance_seconds = advance_seconds
+        self.acquire_calls = 0
+
+    async def snapshot(self, endpoint_id: str) -> HealthSnapshot:
+        return HealthSnapshot(endpoint_id=endpoint_id, rolling_ttft_ms=1)
+
+    async def acquire(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> HealthDecision:
+        self.acquire_calls += 1
+        self.clock.advance(self.advance_seconds)
+        return HealthDecision(endpoint_id=endpoint_id, allowed=True)
+
+    async def release_probe(
+        self, endpoint_id: str, *, owner_id: str | None = None
+    ) -> None:
+        return None
+
+    async def record_success(
+        self,
+        endpoint_id: str,
+        ttft_ms: float | None = None,
+        *,
+        owner_id: str | None = None,
+    ) -> None:
+        return None
+
+    async def record_provider_failure(
+        self, endpoint_id: str, failure: Any, *, owner_id: str | None = None
+    ) -> None:
+        return None
+
+
+class AdvanceReserveLedger:
+    def __init__(self, clock: Clock, advance_seconds: float) -> None:
+        self.clock = clock
+        self.advance_seconds = advance_seconds
+        self.delegate: PostgresLedger | None = None
+
+    async def reserve(self, **kwargs: Any) -> Any:
+        assert self.delegate is not None
+        result = await self.delegate.reserve(**kwargs)
+        self.clock.advance(self.advance_seconds)
+        return result
+
+    async def settle(self, **kwargs: Any) -> Any:
+        assert self.delegate is not None
+        return await self.delegate.settle(**kwargs)
+
+    async def void(self, **kwargs: Any) -> Any:
+        assert self.delegate is not None
+        return await self.delegate.void(**kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["reserve", "acquire"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_post_reservation_deadline_voids_unused_reservation(
+    stage: str, stream: bool
+) -> None:
+    clock = Clock()
+    clock.now = 1_000.0
+    health = DeadlineHealth(clock, 2.0 if stage == "acquire" else 0.0)
+    ledger = AdvanceReserveLedger(clock, 2.0 if stage == "reserve" else 0.0)
+    provider = CountingAdapter(SimulatorAdapter())
+    async with make_harness(provider=provider, health=health, ledger=ledger) as harness:
+        ledger.delegate = PostgresLedger(harness.sessions)
+        key = f"deadline-{stage}-{stream}"
+        with (
+            patch("gateway.api.routes.time", SimpleNamespace(monotonic=clock)),
+            patch("gateway.services.gateway.time", SimpleNamespace(monotonic=clock)),
+        ):
+            async with harness.client() as client:
+                response = await post_generate(
+                    client, body(first_token_ms=1000, stream=stream), key
+                )
+        if stream:
+            events = sse_events(response.text)
+            assert events[-1][0] == "error", response.text
+            assert events[-1][1]["error"]["code"] == "no_eligible_endpoint_available"
+        else:
+            assert response.status_code == 503, response.text
+            assert response.json()["error"]["code"] == "no_eligible_endpoint_available"
+        row = await harness.store.get_request_by_idempotency("tenant-dev", key)
+        assert row is not None and row.status == "failed"
+        attempt = row.attempts[0]
+        assert attempt.outcome == "endpoint_unavailable"
+        assert attempt.reservation is not None
+        assert attempt.reservation.state == "voided"
+        assert attempt.reservation.void_reason == "deadline_exceeded_before_dispatch"
+        budget = await harness.store.get_budget("tenant-dev", "monthly")
+        assert budget is not None and budget.available_usd == budget.limit_usd
+        assert health.acquire_calls == (1 if stage == "acquire" else 0)
         assert provider.calls == 0
 
 

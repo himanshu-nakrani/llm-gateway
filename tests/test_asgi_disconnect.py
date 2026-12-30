@@ -150,3 +150,80 @@ async def test_asgi_23_disconnect_shields_probe_and_ledger_cleanup() -> None:
         events = await asyncio.wait_for(replay(), timeout=1)
         assert "event: interrupted" in events[-1]
         assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_asgi_23_disconnect_during_admission_after_headers() -> None:
+    provider = DisconnectStreamAdapter()
+    async with make_harness(provider=provider) as harness:
+        original = harness.store.get_endpoint_facts
+        admission_started = asyncio.Event()
+        release_admission = asyncio.Event()
+
+        async def blocked_facts(*args: Any, **kwargs: Any) -> Any:
+            admission_started.set()
+            await release_admission.wait()
+            return await original(*args, **kwargs)
+
+        harness.store.get_endpoint_facts = blocked_facts
+        payload = body(stream=True)
+        encoded = json.dumps(payload).encode("utf-8")
+        disconnect = asyncio.Event()
+        response_started = asyncio.Event()
+        request_delivered = False
+        messages: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            nonlocal request_delivered
+            if not request_delivered:
+                request_delivered = True
+                return {"type": "http.request", "body": encoded, "more_body": False}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            messages.append(message)
+            if message["type"] == "http.response.start":
+                response_started.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/generate",
+            "raw_path": b"/v1/generate",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"test"),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(encoded)).encode("ascii")),
+                (b"authorization", f"Bearer {GENERATE_KEY}".encode("ascii")),
+                (b"idempotency-key", b"admission-header-disconnect"),
+            ],
+            "client": ("127.0.0.1", 123),
+            "server": ("127.0.0.1", 80),
+        }
+        app_task = asyncio.create_task(harness.app(scope, receive, send))
+        try:
+            await admission_started.wait()
+            await asyncio.wait_for(response_started.wait(), timeout=1)
+            disconnect.set()
+            await asyncio.wait_for(app_task, timeout=2)
+        finally:
+            release_admission.set()
+            if not app_task.done():
+                app_task.cancel()
+                await asyncio.gather(app_task, return_exceptions=True)
+
+        assert any(message["type"] == "http.response.start" for message in messages)
+        row = await harness.store.get_request_by_idempotency(
+            "tenant-dev", "admission-header-disconnect"
+        )
+        assert row is not None
+        assert row.status == "failed"
+        assert row.failure_code == "cancelled"
+        assert not row.attempts
+        assert provider.calls == 0

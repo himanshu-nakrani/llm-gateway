@@ -689,6 +689,28 @@ class GatewayService:
             state.payload.max_output_tokens,
         )
 
+    async def _void_before_dispatch(
+        self, state: _RequestState, attempt: _AttemptContext, *, reason: str
+    ) -> None:
+        """Release an unused reservation and terminally record its attempt."""
+
+        await self.ledger.void(attempt_id=attempt.attempt_id, reason=reason)
+        if state.settled_total is None:
+            state.settled_total = _ZERO
+        await self.store.record_attempt(
+            attempt_id=attempt.attempt_id,
+            request_id=state.request_id,
+            ordinal=attempt.ordinal,
+            endpoint_id=attempt.fact.endpoint.id,
+            outcome="endpoint_unavailable",
+            latency_ms=int((time.monotonic() - attempt.started) * 1000),
+            failure_code="no_eligible_endpoint_available",
+        )
+        attempt.outcome = "endpoint_unavailable"
+        attempt.outcome_recorded = True
+        attempt.health_recorded = True
+        attempt.probe = False
+
     async def _begin_attempt(self, state: _RequestState) -> _AttemptContext | None:
         if self._remaining_ms(state) <= 0:
             raise APIError(
@@ -768,34 +790,26 @@ class GatewayService:
             # exactly this attempt's probe; non-owners are no-ops in the store.
             attempt.probe = True
             try:
-                async with asyncio.timeout(self._remaining_seconds(state)):
-                    admission = await self.health.acquire(
-                        fact.endpoint.id, owner_id=attempt.attempt_id
+                try:
+                    async with asyncio.timeout(self._remaining_seconds(state)):
+                        admission = await self.health.acquire(
+                            fact.endpoint.id, owner_id=attempt.attempt_id
+                        )
+                except APIError:
+                    raise
+                except Exception:
+                    admission = None
+                self._remaining_seconds(state)
+            except APIError as exc:
+                if exc.code == "no_eligible_endpoint_available":
+                    await self._void_before_dispatch(
+                        state, attempt, reason="deadline_exceeded_before_dispatch"
                     )
-            except APIError:
                 raise
-            except Exception:
-                admission = None
-            self._remaining_seconds(state)
             if admission is not None and not admission.allowed:
-                await self.ledger.void(
-                    attempt_id=attempt.attempt_id,
-                    reason="endpoint_unavailable_before_dispatch",
+                await self._void_before_dispatch(
+                    state, attempt, reason="endpoint_unavailable_before_dispatch"
                 )
-                if state.settled_total is None:
-                    state.settled_total = _ZERO
-                await self.store.record_attempt(
-                    attempt_id=attempt.attempt_id,
-                    request_id=state.request_id,
-                    ordinal=ordinal,
-                    endpoint_id=fact.endpoint.id,
-                    outcome="endpoint_unavailable",
-                    failure_code="no_eligible_endpoint_available",
-                )
-                attempt.outcome = "endpoint_unavailable"
-                attempt.outcome_recorded = True
-                attempt.health_recorded = True
-                attempt.probe = False
                 return None
         attempt.probe = bool(
             admission is not None and admission.allowed and admission.half_open
@@ -1573,6 +1587,33 @@ class GatewayService:
             data["attempt"] = attempt
         return self._sse(state, "decision", data)
 
+    async def prepare_stream(
+        self,
+        *,
+        auth: AuthContext,
+        payload: GenerateRequest,
+        idempotency_key: str | None,
+        correlation_id: str,
+        trace_id: str,
+        admission_started: float | None = None,
+    ) -> tuple[Request | None, _RequestState | None]:
+        """Create or reload one request without routing or reserving budget."""
+
+        try:
+            return await self._create_state(
+                auth=auth,
+                payload=payload,
+                idempotency_key=idempotency_key,
+                correlation_id=correlation_id,
+                trace_id=trace_id,
+                admission_started=admission_started,
+            )
+        except asyncio.CancelledError:
+            await self._cleanup_unadmitted_cancellation(
+                auth=auth, correlation_id=correlation_id
+            )
+            raise
+
     async def stream_generate(
         self,
         *,
@@ -1583,10 +1624,10 @@ class GatewayService:
         trace_id: str,
         admission_started: float | None = None,
     ) -> AsyncIterator[str]:
-        state: _RequestState | None = None
-        visible = False
+        """Compatibility wrapper for direct service callers."""
+
         try:
-            row, state = await self._create_state(
+            row, state = await self.prepare_stream(
                 auth=auth,
                 payload=payload,
                 idempotency_key=idempotency_key,
@@ -1594,11 +1635,31 @@ class GatewayService:
                 trace_id=trace_id,
                 admission_started=admission_started,
             )
-            if row is not None:
-                async for event in self._replay_stream(row):
-                    yield event
-                return
-            assert state is not None
+        except GeneratorExit:
+            await self._cleanup_unadmitted_cancellation(
+                auth=auth, correlation_id=correlation_id
+            )
+            raise
+        events = self.stream_prepared(row, state)
+        try:
+            async for event in events:
+                yield event
+        finally:
+            with anyio.CancelScope(shield=True):
+                await events.aclose()
+
+    async def stream_prepared(
+        self, row: Request | None, state: _RequestState | None
+    ) -> AsyncIterator[str]:
+        """Route and execute an admitted request under the ASGI disconnect listener."""
+
+        if row is not None:
+            async for event in self._replay_stream(row):
+                yield event
+            return
+        assert state is not None
+        visible = False
+        try:
             await self._prepare(state)
             cached = await self._route(state)
             if cached is not None:
@@ -1743,20 +1804,10 @@ class GatewayService:
                         )
                     return
         except GeneratorExit:
-            if state is None:
-                await self._cleanup_unadmitted_cancellation(
-                    auth=auth, correlation_id=correlation_id
-                )
-            else:
-                await self._cleanup_cancellation(state, visible=visible)
+            await self._cleanup_cancellation(state, visible=visible)
             raise
         except asyncio.CancelledError:
-            if state is None:
-                await self._cleanup_unadmitted_cancellation(
-                    auth=auth, correlation_id=correlation_id
-                )
-            else:
-                await self._cleanup_cancellation(state, visible=visible)
+            await self._cleanup_cancellation(state, visible=visible)
             raise
         except APIError as exc:
             if state is None:

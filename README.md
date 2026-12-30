@@ -343,9 +343,9 @@ Coverage includes:
 - Eligibility before cache, quality/deadline/cost routing, and pre-output retry.
 - Policy publication, deterministic cohorts, deployment-version races, optimistic conflicts, and rollback.
 - Strict provider usage/SSE validation, probe-owner fencing, and bounded Redis dependencies.
-- Ambiguous reserve/settlement commits, post-output holds, and settlement-conflict usage preservation.
+- Ambiguous reserve/settlement commits, post-output holds, post-reservation deadline voiding, and settlement-conflict usage preservation.
 - Tool/JSON Schema validation, sensitivity classification, redaction, elevated-inspection privacy, and retention.
-- Ordered SSE interruption and a real ASGI 2.3 `http.disconnect` regression with shielded cleanup.
+- Ordered SSE interruption and real ASGI 2.3 `http.disconnect` regressions during admission and after visible tokens, with shielded cleanup.
 
 Tests use the deterministic simulator and explicit fault injection; no live-provider credentials are required. Postgres is required for the ledger and HTTP integration tests.
 

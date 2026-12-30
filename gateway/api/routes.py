@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import time
-from typing import Any, AsyncIterator
+from typing import Any
 from uuid import uuid4
 
-import anyio
 from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import StreamingResponse
 
@@ -45,16 +44,6 @@ def _trace_id(request: Request) -> str:
     return getattr(request.state, "trace_id", f"trace_{uuid4().hex}")
 
 
-async def _with_first_event(first_event: str, events: Any) -> AsyncIterator[str]:
-    try:
-        yield first_event
-        async for event in events:
-            yield event
-    finally:
-        with anyio.CancelScope(shield=True):
-            await events.aclose()
-
-
 @router.post("/v1/generate", response_model=GenerateResponse)
 async def generate(
     payload: GenerateRequest,
@@ -78,25 +67,13 @@ async def generate(
         "admission_started": admission_started,
     }
     if payload.stream:
-        events: Any = _service(request).stream_generate(**kwargs)
-        try:
-            # Admission errors must be known before StreamingResponse sends a
-            # 200 header. The first event is normally the stored decision.
-            first_event = await anext(events)
-        except StopAsyncIteration:
-            first_event = None
-        except BaseException:
-            with anyio.CancelScope(shield=True):
-                await events.aclose()
-            raise
-        if first_event is None:
-            return StreamingResponse(
-                events,
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
+        service = _service(request)
+        row, state = await service.prepare_stream(**kwargs)
+        # Only request creation happens before the response starts listening for
+        # disconnects. Routing, reservations, probes, and providers run inside
+        # stream_prepared under Starlette's supervision.
         return StreamingResponse(
-            _with_first_event(first_event, events),
+            service.stream_prepared(row, state),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
