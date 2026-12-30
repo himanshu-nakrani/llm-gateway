@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     operator_elevation_ttl_seconds: int = 300
     body_log_ttl_seconds: int = 86400
+    idempotency_replay_timeout_seconds: float = 30.0
+    idempotency_poll_interval_seconds: float = 0.01
     simulator_enabled: bool = True
     simulator_base_url: str | None = None
     quota_enabled: bool = True

@@ -20,14 +20,14 @@ from sqlalchemy import select
 
 from gateway.api.main import create_app
 from gateway.config import Settings
-from gateway.contracts import GenerateRequest
+from gateway.contracts import BudgetStoreUnavailable, GenerateRequest, ProviderChunk, Usage
 from gateway.db import create_engine, create_session_factory
 from gateway.models import AuditEvent, Base, Budget, GatewayKey, Tenant
-from gateway.providers import SimulatorAdapter, SimulatorScenario
+from gateway.providers import HTTPProviderAdapter, SimulatorAdapter, SimulatorScenario
 from gateway.security import hash_gateway_key
 from gateway.services.cache import InMemoryCacheStore
 from gateway.services.gateway import DatabaseAuthenticator, GatewayService
-from gateway.services.health import InMemoryHealthStore
+from gateway.services.health import HealthDecision, InMemoryHealthStore
 from gateway.services.ledger import PostgresLedger
 from gateway.services.postgres import PostgresStore, policy_cohort_bucket
 from gateway.services.seed import seed_database
@@ -78,6 +78,9 @@ async def make_harness(
     *,
     provider: Any | None = None,
     cache: Any | None = None,
+    ledger: Any | None = None,
+    health: Any | None = None,
+    settings_overrides: dict[str, Any] | None = None,
 ) -> AsyncIterator[Harness]:
     assert TEST_DATABASE_URL is not None
     engine = create_engine(TEST_DATABASE_URL)
@@ -97,15 +100,16 @@ async def make_harness(
         auto_migrate=False,
         seed_demo_data=False,
         simulator_enabled=True,
+        **(settings_overrides or {}),
     )
     provider = provider or SimulatorAdapter(scenarios or {})
     service = GatewayService(
         store=store,
-        ledger=PostgresLedger(sessions),
+        ledger=ledger or PostgresLedger(sessions),
         cache=cache or InMemoryCacheStore(),
         provider=provider,
         settings=settings,
-        health=InMemoryHealthStore(),
+        health=health or InMemoryHealthStore(),
         quota=None,
         sessions=sessions,
     )
@@ -571,3 +575,64 @@ async def test_optional_body_logging_redacts_and_purges_expired_bodies() -> None
         async with harness.sessions() as session:
             row = await session.get(Request, request_id)
             assert row is not None and row.response_body is None
+
+
+@pytest.mark.asyncio
+async def test_console_style_activation_publishes_existing_revision(harness: Harness) -> None:
+    policy = await harness.store.get_policy_revision("faq-public", 1)
+    assert policy is not None
+    document = policy.document.model_copy(deep=True)
+    document.default_quality_floor = 0.72
+    async with harness.client() as client:
+        saved = await client.put(
+            "/v1/policies/faq-public",
+            json={
+                "document": document.model_dump(mode="json"),
+                "base_revision": 1,
+                "cohort_percent": None,
+                "activate_revision": None,
+            },
+            headers=headers(ADMIN_KEY),
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["revision"] == 2
+        assert saved.json()["is_current"] is False
+        published = await client.put(
+            "/v1/policies/faq-public",
+            json={
+                "document": document.model_dump(mode="json"),
+                "base_revision": 2,
+                "cohort_percent": 25,
+                "activate_revision": 2,
+            },
+            headers=headers(ADMIN_KEY),
+        )
+        assert published.status_code == 200, published.text
+        assert published.json()["revision"] == 2
+        assert published.json()["cohort_percent"] == 25
+        selected_id = next(
+            f"req-{index}" for index in range(1000) if policy_cohort_bucket(f"req-{index}") < 25
+        )
+        fallback_id = next(
+            f"req-{index}" for index in range(1000) if policy_cohort_bucket(f"req-{index}") >= 25
+        )
+        assert (await harness.store.resolve_policy("faq-public", selected_id)).revision == 2
+        assert (await harness.store.resolve_policy("faq-public", fallback_id)).revision == 1
+        mismatched = await client.put(
+            "/v1/policies/faq-public",
+            json={
+                "document": policy.document.model_dump(mode="json"),
+                "base_revision": 2,
+                "cohort_percent": None,
+                "activate_revision": 2,
+            },
+            headers=headers(ADMIN_KEY),
+        )
+        assert mismatched.status_code == 400
+        rolled_back = await client.post(
+            "/v1/policies/faq-public/rollback",
+            json={"activate_revision": 1, "base_revision": 1},
+            headers=headers(ADMIN_KEY),
+        )
+        assert rolled_back.status_code == 200, rolled_back.text
+        assert (await harness.store.resolve_policy("faq-public", selected_id)).revision == 1

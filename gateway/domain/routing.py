@@ -64,6 +64,7 @@ def estimate_request_input_tokens(request: GenerateRequest) -> int:
     total = estimate_input_tokens(request.input)
     for tool in request.tools:
         total += estimate_input_tokens(tool.name)
+        total += estimate_input_tokens(tool.description or "")
         total += estimate_input_tokens(
             json.dumps(tool.parameters, sort_keys=True, separators=(",", ":"))
         )

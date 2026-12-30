@@ -55,7 +55,7 @@ class ToolSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=128)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=100_000)
     parameters: dict[str, Any] = Field(default_factory=dict)
     side_effect: bool = False
 

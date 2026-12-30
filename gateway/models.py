@@ -248,10 +248,13 @@ class Request(TimestampMixin, Base):
     decision_document: Mapped[dict[str, Any]] = mapped_column(
         json_type(), default=dict, server_default="{}", nullable=False
     )
-    # Bodies are absent by default.  The service sets this only for
-    # idempotent replay or an explicit tenant logging opt-in.
+    # Debug inspection bodies are redacted and exist only with tenant opt-in.
     response_body: Mapped[str | None] = mapped_column(Text)
     response_body_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Exact replay bodies are restricted to the idempotency path and are never
+    # used as the default inspector response.
+    replay_body: Mapped[str | None] = mapped_column(Text)
+    replay_body_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     selected_endpoint_id: Mapped[str | None] = mapped_column(ForeignKey("endpoint.id"))
     failure_code: Mapped[str | None] = mapped_column(String(64))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

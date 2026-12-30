@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, AsyncIterator
 from uuid import uuid4
 
@@ -49,6 +50,7 @@ async def generate(
     request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> Any:
+    admission_started = time.monotonic()
     auth = await _auth(request)
     auth.require("generate")
     if not payload.stream and (not idempotency_key or not idempotency_key.strip()):
@@ -62,6 +64,7 @@ async def generate(
         "idempotency_key": idempotency_key.strip() if idempotency_key else None,
         "correlation_id": _correlation_id(request),
         "trace_id": _trace_id(request),
+        "admission_started": admission_started,
     }
     if payload.stream:
         events: AsyncIterator[str] = _service(request).stream_generate(**kwargs)

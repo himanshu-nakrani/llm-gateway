@@ -264,17 +264,17 @@ class PostgresStore:
         activate_revision: int | None,
         actor_id: str,
     ) -> RoutePolicy:
-        """Create an immutable revision and explicitly change deployment state.
+        """Create a revision or explicitly deploy an existing immutable one.
 
-        Saving a draft does not activate it.  A cohort percentage publishes the
-        new revision beside the current one; 100% or activate_revision performs
-        a full activation.  The latest-revision check is the optimistic lock.
+        With no activation target, saving creates a draft; a cohort percentage
+        publishes that new revision beside the current one and 100% activates
+        it.  With activate_revision, the document must match that existing
+        revision and only its deployment state changes.  The latest-revision
+        check is the optimistic lock in both forms.
         """
 
         if cohort_percent is not None and not 0 <= cohort_percent <= 100:
             raise ValueError("cohort_percent must be between 0 and 100")
-        if cohort_percent is not None and activate_revision is not None:
-            raise ValueError("cohort_percent and activate_revision are mutually exclusive")
 
         async with self._sessions.begin() as session:
             await session.execute(
@@ -295,6 +295,57 @@ class PostgresStore:
                     f"base_revision {base_revision} is stale; latest is {latest}"
                 )
 
+            if activate_revision is not None:
+                # Activation is a deployment operation on an existing immutable
+                # revision, not a request to rewrite its document.  This is the
+                # shape used by the console's explicit cohort Publish action.
+                target = await session.get(RoutePolicy, (name, activate_revision))
+                if target is None:
+                    raise PolicyNotFound(f"policy revision {activate_revision} was not found")
+                if document.model_dump(mode="json") != target.document:
+                    raise ValueError(
+                        "document does not match activate_revision; save a new revision first"
+                    )
+                if cohort_percent is not None and cohort_percent < 100:
+                    if target.is_current:
+                        raise ValueError(
+                            "save a new revision before publishing a current revision to a cohort"
+                        )
+                    for candidate in rows:
+                        if not candidate.is_current:
+                            candidate.cohort_percent = 0
+                    target.is_current = False
+                    target.cohort_percent = cohort_percent
+                    active_revision = next(
+                        (row.revision for row in rows if row.is_current), None
+                    )
+                else:
+                    for candidate in rows:
+                        candidate.is_current = False
+                        candidate.cohort_percent = 0
+                    await session.flush()
+                    target.is_current = True
+                    target.cohort_percent = 100
+                    active_revision = target.revision
+                session.add(
+                    AuditEvent(
+                        actor_id=actor_id,
+                        action="policy.publish",
+                        resource_type="policy",
+                        resource_id=name,
+                        payload={
+                            "base_revision": base_revision,
+                            "revision": target.revision,
+                            "cohort_percent": cohort_percent,
+                            "activate_revision": activate_revision,
+                            "active_revision": active_revision,
+                            "deployment_only": True,
+                        },
+                    )
+                )
+                await session.flush()
+                return target
+
             revision = latest + 1
             new_row = RoutePolicy(
                 name=name,
@@ -307,10 +358,8 @@ class PostgresStore:
             session.add(new_row)
             await session.flush()
 
-            should_activate = (
-                not rows or activate_revision is not None or cohort_percent == 100
-            )
-            active_revision = activate_revision or revision
+            should_activate = not rows or cohort_percent == 100
+            active_revision = revision
             if should_activate:
                 target = (
                     new_row
@@ -530,6 +579,8 @@ class PostgresStore:
         decision_document: Mapping[str, Any] | None | object = _UNSET,
         response_body: str | None | object = _UNSET,
         response_body_expires_at: datetime | None | object = _UNSET,
+        replay_body: str | None | object = _UNSET,
+        replay_body_expires_at: datetime | None | object = _UNSET,
     ) -> Request | None:
         """Update mutable request state only when the tenant owns the request."""
 
@@ -581,14 +632,18 @@ class PostgresStore:
                 row.response_body = response_body  # type: ignore[assignment]
             if response_body_expires_at is not _UNSET:
                 row.response_body_expires_at = response_body_expires_at  # type: ignore[assignment]
+            if replay_body is not _UNSET:
+                row.replay_body = replay_body  # type: ignore[assignment]
+            if replay_body_expires_at is not _UNSET:
+                row.replay_body_expires_at = replay_body_expires_at  # type: ignore[assignment]
             await session.flush()
             return row
 
     async def purge_expired_bodies(self, now: datetime) -> int:
-        """Remove expired optional bodies before replay or inspection."""
+        """Remove expired debug and replay bodies before reading them."""
 
         async with self._sessions.begin() as session:
-            result = await session.execute(
+            debug_result = await session.execute(
                 update(Request)
                 .where(
                     Request.response_body_expires_at.is_not(None),
@@ -596,7 +651,15 @@ class PostgresStore:
                 )
                 .values(response_body=None, response_body_expires_at=None)
             )
-            return int(result.rowcount or 0)
+            replay_result = await session.execute(
+                update(Request)
+                .where(
+                    Request.replay_body_expires_at.is_not(None),
+                    Request.replay_body_expires_at <= now,
+                )
+                .values(replay_body=None, replay_body_expires_at=None)
+            )
+            return int((debug_result.rowcount or 0) + (replay_result.rowcount or 0))
 
     async def record_attempt(
         self,

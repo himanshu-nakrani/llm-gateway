@@ -168,10 +168,12 @@ class HTTPProviderAdapter:
         except (TimeoutError, httpx.TimeoutException):
             raise _timeout() from None
         except httpx.HTTPError:
+            # The request may have been accepted before the transport failed.
+            # Treat a lost response as ambiguous, never as a zero-charge retry.
             raise ProviderFailure(
-                "provider_unavailable",
-                "provider HTTP request failed",
-                retryable=True,
+                "provider_disconnected",
+                "provider HTTP response was lost",
+                retryable=False,
             ) from None
 
         try:
@@ -293,23 +295,17 @@ class HTTPProviderAdapter:
                     retryable=False,
                 )
             raise ProviderFailure(
-                "provider_unavailable",
-                "provider stream ended before the first token",
-                retryable=True,
+                "provider_disconnected",
+                "provider stream ended before a terminal event",
+                retryable=False,
             )
         except (TimeoutError, httpx.TimeoutException):
             raise _timeout() from None
         except httpx.HTTPError:
-            if emitted:
-                raise ProviderFailure(
-                    "provider_disconnected",
-                    "provider HTTP stream disconnected",
-                    retryable=False,
-                ) from None
             raise ProviderFailure(
-                "provider_unavailable",
-                "provider HTTP request failed",
-                retryable=True,
+                "provider_disconnected",
+                "provider HTTP stream response was lost",
+                retryable=False,
             ) from None
         finally:
             if response is not None:

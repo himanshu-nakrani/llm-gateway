@@ -222,15 +222,18 @@ class _RequestState:
     status: str = "pending"
     finalized: bool = False
     sse_sequence: int = 0
+    current_attempt: _AttemptContext | None = None
 
 
-@dataclass(frozen=True)
+@dataclass
 class _AttemptContext:
     attempt_id: str
     ordinal: int
     fact: EndpointFacts
     reservation: Reservation
     started: float
+    probe: bool = False
+    outcome_recorded: bool = False
 
 
 class DatabaseAuthenticator:
@@ -288,7 +291,9 @@ class GatewayService:
         idempotency_key: str | None,
         correlation_id: str,
         trace_id: str,
+        admission_started: float | None = None,
     ) -> tuple[Request | None, _RequestState | None]:
+        started = time.monotonic() if admission_started is None else admission_started
         auth.require("generate")
         body_hash = _body_hash(payload)
         if idempotency_key is not None:
@@ -302,7 +307,7 @@ class GatewayService:
                         "idempotency_conflict",
                         "Idempotency-Key was already used for a different body",
                     )
-                return existing, None
+                return await self._wait_for_replay(existing, auth, idempotency_key), None
 
         request_id = f"req_{uuid4().hex}"
         policy = await self.store.resolve_policy(payload.policy, request_id)
@@ -337,8 +342,7 @@ class GatewayService:
                 "Idempotency-Key was already used for a different body",
             ) from exc
         if not created:
-            return row, None
-        started = time.monotonic()
+            return await self._wait_for_replay(row, auth, idempotency_key), None
         state = _RequestState(
             auth=auth,
             payload=payload,
@@ -352,6 +356,31 @@ class GatewayService:
             decision=decision,
         )
         return None, state
+
+    async def _wait_for_replay(
+        self, row: Request, auth: AuthContext, idempotency_key: str | None
+    ) -> Request:
+        """Wait for the original admission, without a process-local lock."""
+
+        if idempotency_key is None:
+            return row
+        terminal = {"succeeded", "failed", "interrupted"}
+        deadline = time.monotonic() + self.settings.idempotency_replay_timeout_seconds
+        while row.status not in terminal:
+            if time.monotonic() >= deadline:
+                raise APIError(
+                    409,
+                    "idempotency_in_progress",
+                    "the original request is still in flight; retry after it completes",
+                )
+            await asyncio.sleep(self.settings.idempotency_poll_interval_seconds)
+            refreshed = await self.store.get_request_by_idempotency(
+                auth.tenant_id, idempotency_key
+            )
+            if refreshed is None:
+                raise APIError(404, "not_found", "original request not found")
+            row = refreshed
+        return row
 
     async def _append(self, state: _RequestState, event_type: str, payload: Mapping[str, Any]) -> None:
         await self.store.append_event(
@@ -404,6 +433,13 @@ class GatewayService:
             state.recorded_exclusions.add(endpoint)
 
     async def _prepare(self, state: _RequestState) -> None:
+        if self._remaining_ms(state) <= 0:
+            raise APIError(
+                503,
+                "no_eligible_endpoint_available",
+                "first-token deadline exceeded during admission",
+                reasons=[{"endpoint": "", "reason": "deadline_exceeded"}],
+            )
         await self._append(
             state,
             "request.admitted",
@@ -656,6 +692,7 @@ class GatewayService:
             raise APIError(503, "budget_store_unavailable", "budget store is unavailable") from exc
         state.reserved_total += reservation.reserved_usd
         state.attempted_endpoints.add(fact.endpoint.id)
+        admission = None
 
         if self.health is not None:
             try:
@@ -677,31 +714,76 @@ class GatewayService:
                     failure_code="no_eligible_endpoint_available",
                 )
                 return None
-        await self.store.record_attempt(
-            attempt_id=attempt_id,
-            request_id=state.request_id,
-            ordinal=ordinal,
-            endpoint_id=fact.endpoint.id,
-            outcome="dispatched",
+        probe = bool(
+            admission is not None and admission.allowed and admission.half_open
         )
-        await self._append(
-            state,
-            "attempt.reserved",
-            {
-                "attempt_id": attempt_id,
-                "ordinal": ordinal,
-                "endpoint": fact.endpoint.id,
-                "reserved_usd": reservation.reserved_usd,
-                "price_version": reservation.price_version,
-            },
-        )
+        try:
+            await self.store.record_attempt(
+                attempt_id=attempt_id,
+                request_id=state.request_id,
+                ordinal=ordinal,
+                endpoint_id=fact.endpoint.id,
+                outcome="dispatched",
+            )
+            await self._append(
+                state,
+                "attempt.reserved",
+                {
+                    "attempt_id": attempt_id,
+                    "ordinal": ordinal,
+                    "endpoint": fact.endpoint.id,
+                    "reserved_usd": reservation.reserved_usd,
+                    "price_version": reservation.price_version,
+                },
+            )
+        except BaseException:
+            if probe and self.health is not None:
+                await self.health.release_probe(fact.endpoint.id)
+            raise
         return _AttemptContext(
             attempt_id=attempt_id,
             ordinal=ordinal,
             fact=fact,
             reservation=reservation,
             started=time.monotonic(),
+            probe=probe,
         )
+
+    async def _release_abandoned_probe(self, attempt: _AttemptContext) -> None:
+        if attempt.probe and not attempt.outcome_recorded and self.health is not None:
+            attempt.outcome_recorded = True
+            await self.health.release_probe(attempt.fact.endpoint.id)
+
+    async def _cancel_attempt(
+        self, state: _RequestState, attempt: _AttemptContext, *, visible: bool
+    ) -> None:
+        await self._release_abandoned_probe(attempt)
+        try:
+            await self.store.record_attempt(
+                attempt_id=attempt.attempt_id,
+                request_id=state.request_id,
+                ordinal=attempt.ordinal,
+                endpoint_id=attempt.fact.endpoint.id,
+                outcome="cancelled",
+                latency_ms=int((time.monotonic() - attempt.started) * 1000),
+                failure_code="cancelled",
+            )
+            await self._append(
+                state,
+                "attempt.cancelled",
+                {"attempt_id": attempt.attempt_id, "endpoint": attempt.fact.endpoint.id},
+            )
+            if visible:
+                await self._complete(
+                    state,
+                    "interrupted",
+                    output="".join(state.output_parts),
+                    failure_code="cancelled",
+                )
+            else:
+                await self._ensure_failed(state, "cancelled")
+        finally:
+            attempt.outcome_recorded = True
 
     def _remaining_ms(self, state: _RequestState) -> int:
         return max(0, int((state.deadline - time.monotonic()) * 1000))
@@ -892,6 +974,7 @@ class GatewayService:
             )
         if self.health is not None:
             await self.health.record_provider_failure(attempt.fact.endpoint.id, error)
+        attempt.outcome_recorded = True
 
     def _usage_dict(self, state: _RequestState) -> dict[str, Any]:
         return {
@@ -913,18 +996,17 @@ class GatewayService:
             return
         state.status = status
         state.decision["usage"] = self._usage_dict(state)
-        if output is None:
-            body = None
-        elif state.idempotency_key is not None:
-            # Replay requires the exact original response, not a redacted copy.
-            body = output
-        elif state.auth.logging_enabled:
-            body = redact_text(output)
-        else:
-            body = None
+        debug_body = (
+            redact_text(output)
+            if output is not None and state.auth.logging_enabled
+            else None
+        )
+        replay_body = (
+            output if output is not None and state.idempotency_key is not None else None
+        )
         body_expires_at = (
             utcnow() + timedelta(seconds=self.settings.body_log_ttl_seconds)
-            if body is not None
+            if debug_body is not None or replay_body is not None
             else None
         )
         await self.store.update_request(
@@ -935,8 +1017,10 @@ class GatewayService:
             failure_code=failure_code,
             completed_at=utcnow(),
             decision_document=state.decision,
-            response_body=body,
-            response_body_expires_at=body_expires_at,
+            response_body=debug_body,
+            response_body_expires_at=body_expires_at if debug_body is not None else None,
+            replay_body=replay_body,
+            replay_body_expires_at=body_expires_at if replay_body is not None else None,
         )
         await self._append(
             state,
@@ -947,7 +1031,25 @@ class GatewayService:
 
     async def _ensure_failed(self, state: _RequestState, code: str) -> None:
         if not state.finalized:
+            if state.current_attempt is not None:
+                await self._release_abandoned_probe(state.current_attempt)
             await self._complete(state, "failed", failure_code=code)
+
+    async def _complete_stream_error(
+        self, state: _RequestState, *, visible: bool, code: str
+    ) -> str:
+        if state.current_attempt is not None:
+            await self._release_abandoned_probe(state.current_attempt)
+        if visible:
+            await self._complete(
+                state,
+                "interrupted",
+                output="".join(state.output_parts),
+                failure_code=code,
+            )
+            return "interrupted"
+        await self._ensure_failed(state, code)
+        return "error"
 
     def _state_response(self, state: _RequestState, output: str | None) -> GenerateResponse:
         route = None
@@ -967,6 +1069,8 @@ class GatewayService:
     async def _dispatch_nonstream(self, state: _RequestState) -> ProviderResult:
         while True:
             attempt = await self._begin_attempt(state)
+            if attempt is not None:
+                state.current_attempt = attempt
             if attempt is None:
                 if self._retry_allowed(state, retryable=True) and await self._retry_route(
                     state, "endpoint_unavailable"
@@ -1007,6 +1111,7 @@ class GatewayService:
             )
             if self.health is not None:
                 await self.health.record_success(attempt.fact.endpoint.id, ttft)
+            attempt.outcome_recorded = True
             state.output_parts = [result.text]
             await self._complete(state, "succeeded", output=result.text)
             if (
@@ -1034,6 +1139,7 @@ class GatewayService:
         idempotency_key: str | None,
         correlation_id: str,
         trace_id: str,
+        admission_started: float | None = None,
     ) -> GenerateResponse:
         row, state = await self._create_state(
             auth=auth,
@@ -1041,9 +1147,10 @@ class GatewayService:
             idempotency_key=idempotency_key,
             correlation_id=correlation_id,
             trace_id=trace_id,
+            admission_started=admission_started,
         )
         if row is not None:
-            return self._record_response(row)
+            return self._record_response(row, replay=True)
         assert state is not None
         try:
             await self._prepare(state)
@@ -1058,6 +1165,10 @@ class GatewayService:
                 return self._state_response(state, cached.output)
             result = await self._dispatch_nonstream(state)
             return self._state_response(state, result.text)
+        except asyncio.CancelledError:
+            if state.current_attempt is not None:
+                await self._cancel_attempt(state, state.current_attempt, visible=False)
+            raise
         except APIError as exc:
             await self._ensure_failed(state, exc.code)
             raise
@@ -1103,6 +1214,7 @@ class GatewayService:
         idempotency_key: str | None,
         correlation_id: str,
         trace_id: str,
+        admission_started: float | None = None,
     ) -> AsyncIterator[str]:
         row, state = await self._create_state(
             auth=auth,
@@ -1110,6 +1222,7 @@ class GatewayService:
             idempotency_key=idempotency_key,
             correlation_id=correlation_id,
             trace_id=trace_id,
+            admission_started=admission_started,
         )
         if row is not None:
             async for event in self._replay_stream(row):
@@ -1140,6 +1253,8 @@ class GatewayService:
 
             while True:
                 attempt = await self._begin_attempt(state)
+                if attempt is not None:
+                    state.current_attempt = attempt
                 if attempt is None:
                     if self._retry_allowed(state, retryable=True) and await self._retry_route(
                         state, "endpoint_unavailable"
@@ -1187,6 +1302,7 @@ class GatewayService:
                     )
                     if self.health is not None:
                         await self.health.record_success(attempt.fact.endpoint.id, ttft_ms)
+                    attempt.outcome_recorded = True
                     output = "".join(state.output_parts)
                     await self._complete(state, "succeeded", output=output)
                     if (
@@ -1249,11 +1365,19 @@ class GatewayService:
                             },
                         )
                     return
+        except asyncio.CancelledError:
+            if state.current_attempt is not None:
+                await self._cancel_attempt(state, state.current_attempt, visible=visible)
+            elif not state.finalized:
+                await self._ensure_failed(state, "cancelled")
+            raise
         except APIError as exc:
-            await self._ensure_failed(state, exc.code)
+            terminal = await self._complete_stream_error(
+                state, visible=visible, code=exc.code
+            )
             yield self._sse(
                 state,
-                "interrupted" if visible else "error",
+                terminal,
                 {
                     "error": {"code": exc.code, "message": exc.message},
                     "usage": state.decision.get("usage", self._usage_dict(state)),
@@ -1261,24 +1385,38 @@ class GatewayService:
                 },
             )
         except BudgetExceeded:
-            await self._ensure_failed(state, "budget_exceeded")
+            terminal = await self._complete_stream_error(
+                state, visible=visible, code="budget_exceeded"
+            )
             yield self._sse(
                 state,
-                "error",
-                {"error": {"code": "budget_exceeded", "message": "tenant budget exceeded"}},
+                terminal,
+                {
+                    "error": {"code": "budget_exceeded", "message": "tenant budget exceeded"},
+                    "usage": state.decision.get("usage", self._usage_dict(state)),
+                    "correlation_id": state.correlation_id,
+                },
             )
         except BudgetStoreUnavailable:
-            await self._ensure_failed(state, "budget_store_unavailable")
+            terminal = await self._complete_stream_error(
+                state, visible=visible, code="budget_store_unavailable"
+            )
             yield self._sse(
                 state,
-                "error",
-                {"error": {"code": "budget_store_unavailable", "message": "budget store is unavailable"}},
+                terminal,
+                {
+                    "error": {"code": "budget_store_unavailable", "message": "budget store is unavailable"},
+                    "usage": state.decision.get("usage", self._usage_dict(state)),
+                    "correlation_id": state.correlation_id,
+                },
             )
         except Exception:
-            await self._ensure_failed(state, "provider_unavailable")
+            terminal = await self._complete_stream_error(
+                state, visible=visible, code="provider_unavailable"
+            )
             yield self._sse(
                 state,
-                "interrupted" if visible else "error",
+                terminal,
                 {
                     "error": {"code": "provider_unavailable", "message": "provider request failed"},
                     "usage": state.decision.get("usage", self._usage_dict(state)),
@@ -1287,7 +1425,7 @@ class GatewayService:
             )
 
     async def _replay_stream(self, row: Request) -> AsyncIterator[str]:
-        response = self._record_response(row)
+        response = self._record_response(row, replay=True)
         decision = {
             "request_id": response.request_id,
             "route": response.route.model_dump() if response.route else None,
@@ -1322,12 +1460,16 @@ class GatewayService:
                 sequence,
             ).encode()
 
-    def _stored_body(self, row: Request) -> str | None:
+    def _stored_body(self, row: Request, *, replay: bool = False) -> str | None:
+        if replay:
+            if expired(row.replay_body_expires_at, utcnow()):
+                return None
+            return row.replay_body
         if expired(row.response_body_expires_at, utcnow()):
             return None
         return row.response_body
 
-    def _record_response(self, row: Request) -> GenerateResponse:
+    def _record_response(self, row: Request, *, replay: bool = False) -> GenerateResponse:
         document = dict(row.decision_document or {})
         route_data = document.get("route")
         if not route_data and row.selected_endpoint is not None:
@@ -1341,7 +1483,7 @@ class GatewayService:
             route=route,
             decision=_decision_view(document, row),
             cache=CacheView(status=row.cache_status, reason=row.cache_reason),
-            output=self._stored_body(row),
+            output=self._stored_body(row, replay=replay),
             usage=usage,
             correlation_id=row.correlation_id,
             status=row.status,

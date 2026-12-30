@@ -276,11 +276,13 @@ export default function PolicyEditor({
       setError("Choose an earlier stored revision to activate.");
       return;
     }
+    const currentRevision =
+      revisions.find((item) => item.is_current)?.revision ?? revision.revision;
 
     await completeMutation("rollback", () =>
       consoleApi.rollbackPolicy(name, {
         activate_revision: activateRevision,
-        base_revision: revision.revision,
+        base_revision: currentRevision,
       }),
     );
   }

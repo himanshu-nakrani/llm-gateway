@@ -102,6 +102,8 @@ CREATE TABLE request (
     decision_document JSONB NOT NULL DEFAULT '{}'::jsonb,
     response_body TEXT,
     response_body_expires_at TIMESTAMPTZ,
+    replay_body TEXT,
+    replay_body_expires_at TIMESTAMPTZ,
     selected_endpoint_id VARCHAR(128) REFERENCES endpoint(id),
     failure_code VARCHAR(64),
     completed_at TIMESTAMPTZ,
