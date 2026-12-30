@@ -1,0 +1,63 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: gateway
+      POSTGRES_DB: llm_gateway
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d llm_gateway"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    volumes:
+      - gateway-postgres:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  simulator:
+    build: .
+    command: ["uvicorn", "simulator.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "8001:8001"
+
+  gateway:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+asyncpg://gateway:gateway@postgres:5432/llm_gateway
+      REDIS_URL: redis://redis:6379/0
+      GATEWAY_GENERATE_KEY: ${GATEWAY_GENERATE_KEY:-dev-generate-key-0123456789abcdef0123456789abcdef}
+      GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:-dev-admin-key-0123456789abcdef0123456789abcdef}
+      SIMULATOR_BASE_URL: http://simulator:8001
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      simulator:
+        condition: service_started
+
+  web:
+    build: ./web
+    environment:
+      GATEWAY_API_URL: http://gateway:8000
+      GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:-dev-admin-key-0123456789abcdef0123456789abcdef}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - gateway
+
+volumes:
+  gateway-postgres:
