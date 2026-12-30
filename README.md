@@ -34,7 +34,7 @@ Services are exposed on:
 | Postgres | `localhost:5433` |
 | Redis | `localhost:6379` |
 
-The compose file is intended for local development. Set strong, distinct credentials before using any shared environment. `AUTO_MIGRATE` and `SEED_DEMO_DATA` are explicitly enabled there; disable demo seeds outside development and apply `migrations/001_initial.sql` through the deployment migration process.
+The compose file is intended for local development. Set strong, distinct credentials before using any shared environment. `AUTO_MIGRATE` and `SEED_DEMO_DATA` are explicitly enabled there; disable demo seeds outside development and apply `migrations/001_initial.sql` followed by `migrations/002_separate_replay_bodies.sql` through the deployment migration process. The second migration is idempotent and separates exact replay state from debug inspection state on existing installations.
 
 ## Run locally
 
@@ -89,7 +89,7 @@ Use `GET /v1/requests/{id}` with the owning generate key. Admin keys can list/ed
 | `GET /v1/ops/aggregates` | Derive tenant request/cache/latency/spend aggregates |
 | `GET /healthz` | Process liveness |
 
-Money is returned as decimal strings, never JSON floats. Prompt/response bodies are not stored by default. Bodies needed for idempotency replay or explicit tenant debug logging have a configurable TTL (`BODY_LOG_TTL_SECONDS`); debug copies are redacted and expired copies are purged before replay or inspection.
+Money is returned as decimal strings, never JSON floats. Prompt/response bodies are not stored by default. Exact idempotency replay bodies are restricted to the replay path; inspector bodies exist only with tenant debug opt-in and are redacted. Both have a configurable TTL (`BODY_LOG_TTL_SECONDS`), and expired copies are purged before replay or inspection. If an identical request is still in flight, replay waits for its terminal record using `IDEMPOTENCY_REPLAY_TIMEOUT_SECONDS` and `IDEMPOTENCY_POLL_INTERVAL_SECONDS` rather than fabricating a failure or dispatching twice.
 
 ## Verification
 

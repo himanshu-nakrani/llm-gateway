@@ -144,7 +144,7 @@ export default function PoliciesPanel({
           </section>
 
           <PolicyEditor
-            key={`${policy.name}:${revision.revision}`}
+            key={`policy-editor:${policy.name}:${revision.revision}`}
             name={policy.name}
             revision={revision}
             revisions={policy.revisions}
@@ -152,7 +152,7 @@ export default function PoliciesPanel({
           />
 
           <PolicyDiff
-            key={`${policy.name}:${revision.revision}`}
+            key={`policy-diff:${policy.name}:${revision.revision}`}
             revisions={policy.revisions}
             selectedRevision={revision.revision}
           />
