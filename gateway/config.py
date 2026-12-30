@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     body_log_ttl_seconds: int = 86400
     idempotency_replay_timeout_seconds: float = 30.0
     idempotency_poll_interval_seconds: float = 0.01
+    cancellation_cleanup_timeout_seconds: float = 5.0
     simulator_enabled: bool = True
     simulator_base_url: str | None = None
     quota_enabled: bool = True

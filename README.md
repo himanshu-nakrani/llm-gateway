@@ -89,7 +89,7 @@ Use `GET /v1/requests/{id}` with the owning generate key. Admin keys can list/ed
 | `GET /v1/ops/aggregates` | Derive tenant request/cache/latency/spend aggregates |
 | `GET /healthz` | Process liveness |
 
-Money is returned as decimal strings, never JSON floats. Prompt/response bodies are not stored by default. Exact idempotency replay bodies are restricted to the replay path; inspector bodies exist only with tenant debug opt-in and are redacted. Both have a configurable TTL (`BODY_LOG_TTL_SECONDS`), and expired copies are purged before replay or inspection. If an identical request is still in flight, replay waits for its terminal record using `IDEMPOTENCY_REPLAY_TIMEOUT_SECONDS` and `IDEMPOTENCY_POLL_INTERVAL_SECONDS` rather than fabricating a failure or dispatching twice.
+Money is returned as decimal strings, never JSON floats. Prompt/response bodies are not stored by default. Exact idempotency replay bodies are restricted to the replay path; inspector bodies exist only with tenant debug opt-in and are redacted. Both have a configurable TTL (`BODY_LOG_TTL_SECONDS`), and expired copies are purged before replay or inspection. If an identical request is still in flight, replay waits for its terminal record using `IDEMPOTENCY_REPLAY_TIMEOUT_SECONDS` and `IDEMPOTENCY_POLL_INTERVAL_SECONDS` rather than fabricating a failure or dispatching twice. Real ASGI disconnect cleanup is shielded from repeated parent cancellation and bounded by `CANCELLATION_CLEANUP_TIMEOUT_SECONDS` (default 5 seconds); cleanup timeouts are logged.
 
 ## Verification
 

@@ -11,14 +11,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from math import ceil
-from typing import Any, AsyncIterator, Mapping, Sequence
+from typing import Any, AsyncIterator, Awaitable, Mapping, Sequence
 from uuid import uuid4
 
+import anyio
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
@@ -83,6 +85,7 @@ from gateway.services.postgres import (
 
 _MONEY_QUANTUM = Decimal("0.000000000000000001")
 _ZERO = Decimal(0)
+logger = logging.getLogger("gateway.services.gateway")
 
 
 def _money(value: Decimal | None) -> str | None:
@@ -783,12 +786,35 @@ class GatewayService:
                 },
             )
         except BaseException:
-            if attempt.probe and self.health is not None:
-                attempt.health_recorded = True
-                await self.health.release_probe(fact.endpoint.id)
+            await self._run_cleanup(
+                self._release_abandoned_probe(attempt), state.request_id
+            )
             raise
         attempt.started = time.monotonic()
         return attempt
+
+    async def _run_cleanup(self, operation: Awaitable[None], request_id: str) -> None:
+        """Finish disconnect cleanup despite repeated parent cancellation."""
+
+        with anyio.move_on_after(
+            self.settings.cancellation_cleanup_timeout_seconds, shield=True
+        ) as scope:
+            await operation
+        if scope.cancel_called:
+            logger.error("cancellation cleanup timed out for request %s", request_id)
+
+    async def _cleanup_cancellation(
+        self, state: _RequestState, *, visible: bool
+    ) -> None:
+        if state.current_attempt is not None:
+            operation = self._cancel_attempt(
+                state, state.current_attempt, visible=visible
+            )
+        elif not state.finalized:
+            operation = self._ensure_failed(state, "cancelled")
+        else:
+            return
+        await self._run_cleanup(operation, state.request_id)
 
     async def _release_abandoned_probe(self, attempt: _AttemptContext) -> None:
         if attempt.probe and not attempt.health_recorded and self.health is not None:
@@ -1310,10 +1336,7 @@ class GatewayService:
             result = await self._dispatch_nonstream(state)
             return self._state_response(state, result.text)
         except asyncio.CancelledError:
-            if state.current_attempt is not None:
-                await self._cancel_attempt(state, state.current_attempt, visible=False)
-            elif not state.finalized:
-                await self._ensure_failed(state, "cancelled")
+            await self._cleanup_cancellation(state, visible=False)
             raise
         except APIError as exc:
             await self._ensure_failed(state, exc.code)
@@ -1517,10 +1540,7 @@ class GatewayService:
                         )
                     return
         except asyncio.CancelledError:
-            if state.current_attempt is not None:
-                await self._cancel_attempt(state, state.current_attempt, visible=visible)
-            elif not state.finalized:
-                await self._ensure_failed(state, "cancelled")
+            await self._cleanup_cancellation(state, visible=visible)
             raise
         except APIError as exc:
             terminal = await self._complete_stream_error(
