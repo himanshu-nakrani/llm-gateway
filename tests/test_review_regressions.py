@@ -747,3 +747,63 @@ async def test_cancellation_after_settlement_commit_reconciles_persisted_usage()
         assert Decimal(usage["settled_usd"]) == attempt.reservation.settled_usd
         assert usage["input_tokens"] == attempt.input_tokens
         assert usage["output_tokens"] == attempt.output_tokens
+
+
+class OverUsageStreamAdapter:
+    async def generate(self, endpoint: Any, request: Any, timeout_ms: int) -> Any:
+        raise AssertionError("non-streaming dispatch was not expected")
+
+    def stream(self, endpoint: Any, request: Any, timeout_ms: int) -> Any:
+        return self._stream()
+
+    async def _stream(self) -> Any:
+        yield ProviderChunk(text="visible")
+        yield ProviderChunk(
+            usage=Usage(input_tokens=1_000_000, output_tokens=1_000_000),
+            finish_reason="stop",
+        )
+
+
+@pytest.mark.asyncio
+async def test_post_output_reconciliation_cancellation_remains_interrupted() -> None:
+    async with make_harness(provider=OverUsageStreamAdapter()) as harness:
+        original = harness.store.record_attempt
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def block_reconciliation_write(**kwargs: Any) -> Any:
+            result = await original(**kwargs)
+            if kwargs.get("outcome") == "reconciliation_required":
+                started.set()
+                await release.wait()
+            return result
+
+        harness.store.record_attempt = block_reconciliation_write
+        # Consume in a separate task so cancellation occurs after the token and
+        # after the reconciliation_required attempt write has committed.
+        async def consume() -> None:
+            async for _ in harness.service.stream_generate(
+                auth=direct_auth(),
+                payload=GenerateRequest.model_validate(body(stream=True)),
+                idempotency_key="cancel-visible-reconciliation",
+                correlation_id="corr-cancel-visible-reconciliation",
+                trace_id="trace-cancel-visible-reconciliation",
+                admission_started=time.monotonic(),
+            ):
+                pass
+
+        task = asyncio.create_task(consume())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        row = await harness.store.get_request_by_idempotency(
+            "tenant-dev", "cancel-visible-reconciliation"
+        )
+        assert row is not None
+        assert row.status == "interrupted"
+        replay = [event async for event in harness.service._replay_stream(row)]
+        parsed = sse_events("".join(replay))
+        assert parsed[-1][0] == "interrupted"
+        assert parsed[-1][1]["error"]["code"] == row.decision_document["terminal_code"]

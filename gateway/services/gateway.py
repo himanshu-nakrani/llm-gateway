@@ -826,7 +826,7 @@ class GatewayService:
                 "succeeded"
                 if persisted.outcome in {"succeeded", "completed_usage_unknown"}
                 else "interrupted"
-                if persisted.outcome == "interrupted"
+                if visible or persisted.outcome == "interrupted"
                 else "failed"
             )
             state.terminal_code = persisted.failure_code
@@ -874,7 +874,7 @@ class GatewayService:
                 "succeeded"
                 if attempt.outcome in {"succeeded", "completed_usage_unknown"}
                 else "interrupted"
-                if attempt.outcome == "interrupted"
+                if visible or attempt.outcome == "interrupted"
                 else "failed"
             )
             await self._complete(
