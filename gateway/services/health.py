@@ -240,7 +240,11 @@ def _failure_is_transient(
     # handled above because it is explicitly a transient/cooldown outcome.
     if status_code is not None and 400 <= status_code < 500:
         return False
-    if "timeout" in kind or kind in {"network", "network_error", "connection_error"}:
+    if "timeout" in kind or "disconnect" in kind or kind in {
+        "network",
+        "network_error",
+        "connection_error",
+    }:
         return True
     if kind in {"client", "client_error", "request_error", "invalid_request"}:
         return False
@@ -467,6 +471,8 @@ class _BaseHealthStore:
                 status_code = 429
             elif "timeout" in normalized or "timed_out" in normalized:
                 error_kind = "timeout"
+            elif "disconnect" in normalized or "network" in normalized:
+                error_kind = "network"
             elif normalized in {"500", "502", "503", "504"} or normalized.startswith("5xx"):
                 status_code = int(normalized) if normalized.isdigit() else 500
             elif normalized.isdigit() and 100 <= int(normalized) <= 599:

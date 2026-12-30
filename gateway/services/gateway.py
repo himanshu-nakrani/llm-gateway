@@ -234,6 +234,7 @@ class _AttemptContext:
     started: float
     probe: bool = False
     outcome_recorded: bool = False
+    outcome: str | None = None
 
 
 class DatabaseAuthenticator:
@@ -588,7 +589,10 @@ class GatewayService:
             state.eligibility,
             eligible=tuple(state.eligible_facts[endpoint_id] for endpoint_id in eligible_ids),
         )
-        routing = rank_eligible(state.payload, state.policy, eligibility)
+        ranking_request = state.payload.model_copy(
+            update={"first_token_ms": max(1, self._remaining_ms(state))}
+        )
+        routing = rank_eligible(ranking_request, state.policy, eligibility)
         state.decision["excluded"] = [
             {"endpoint": item.endpoint_id, "reason": item.reason_code, "phase": item.phase}
             for item in routing.excluded
@@ -757,6 +761,23 @@ class GatewayService:
     async def _cancel_attempt(
         self, state: _RequestState, attempt: _AttemptContext, *, visible: bool
     ) -> None:
+        if state.finalized:
+            return
+        if attempt.outcome_recorded:
+            status = (
+                "succeeded"
+                if attempt.outcome in {"succeeded", "completed_usage_unknown"}
+                else "interrupted"
+                if attempt.outcome == "interrupted"
+                else "failed"
+            )
+            await self._complete(
+                state,
+                status,
+                output="".join(state.output_parts),
+                failure_code=None if status == "succeeded" else attempt.outcome,
+            )
+            return
         await self._release_abandoned_probe(attempt)
         try:
             await self.store.record_attempt(
@@ -974,6 +995,7 @@ class GatewayService:
             )
         if self.health is not None:
             await self.health.record_provider_failure(attempt.fact.endpoint.id, error)
+        attempt.outcome = outcome
         attempt.outcome_recorded = True
 
     def _usage_dict(self, state: _RequestState) -> dict[str, Any]:
@@ -1111,6 +1133,7 @@ class GatewayService:
             )
             if self.health is not None:
                 await self.health.record_success(attempt.fact.endpoint.id, ttft)
+            attempt.outcome = "succeeded" if result.usage is not None else "completed_usage_unknown"
             attempt.outcome_recorded = True
             state.output_parts = [result.text]
             await self._complete(state, "succeeded", output=result.text)
@@ -1168,6 +1191,8 @@ class GatewayService:
         except asyncio.CancelledError:
             if state.current_attempt is not None:
                 await self._cancel_attempt(state, state.current_attempt, visible=False)
+            elif not state.finalized:
+                await self._ensure_failed(state, "cancelled")
             raise
         except APIError as exc:
             await self._ensure_failed(state, exc.code)
@@ -1302,6 +1327,7 @@ class GatewayService:
                     )
                     if self.health is not None:
                         await self.health.record_success(attempt.fact.endpoint.id, ttft_ms)
+                    attempt.outcome = "succeeded" if usage is not None else "completed_usage_unknown"
                     attempt.outcome_recorded = True
                     output = "".join(state.output_parts)
                     await self._complete(state, "succeeded", output=output)

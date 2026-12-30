@@ -15,12 +15,13 @@ from gateway.contracts import (
     DataClass,
     GenerateRequest,
     ProviderChunk,
+    ProviderFailure,
     Usage,
 )
 from gateway.models import Request, Reservation
 from gateway.providers import HTTPProviderAdapter, SimulatorAdapter, SimulatorScenario
 from gateway.security import AuthContext
-from gateway.services.health import InMemoryHealthStore
+from gateway.services.health import HealthDecision, HealthSnapshot, InMemoryHealthStore
 from gateway.services.ledger import PostgresLedger
 from test_api import (
     GENERATE_KEY,
@@ -298,3 +299,145 @@ async def test_cancelled_half_open_stream_releases_probe_and_holds_charge() -> N
             reservations = list((await session.scalars(select(Reservation))).all())
             assert len(reservations) == 1
             assert reservations[0].state == "held"
+
+
+@pytest.mark.asyncio
+async def test_disconnects_open_and_reopen_health_breaker() -> None:
+    clock = Clock()
+    health = InMemoryHealthStore(clock=clock, open_seconds=30)
+    failure = ProviderFailure("provider_disconnected", "lost response", retryable=False)
+    for _ in range(5):
+        await health.record_provider_failure("low-cost-a", failure)
+    assert (await health.snapshot("low-cost-a")).circuit_open
+    clock.now = 31.0
+    probe = await health.acquire("low-cost-a")
+    assert probe.allowed and probe.half_open
+    await health.record_provider_failure("low-cost-a", failure)
+    assert (await health.snapshot("low-cost-a")).circuit_open
+
+
+class BlockingCache:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def get(self, key: str) -> Any:
+        return None
+
+    async def set(self, key: str, entry: Any, ttl_seconds: int) -> None:
+        self.started.set()
+        await self.release.wait()
+
+
+def direct_auth() -> AuthContext:
+    return AuthContext(
+        tenant_id="tenant-dev",
+        key_id="key-dev-generate",
+        scopes=frozenset({"generate"}),
+        data_class=DataClass.PUBLIC,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_completion_preserves_successful_attempt() -> None:
+    cache = BlockingCache()
+    async with make_harness(cache=cache) as harness:
+        task = asyncio.create_task(
+            harness.service.generate(
+                auth=direct_auth(),
+                payload=GenerateRequest.model_validate(body()),
+                idempotency_key="cancel-after-complete",
+                correlation_id="corr-cancel-after-complete",
+                trace_id="trace-cancel-after-complete",
+                admission_started=time.monotonic(),
+            )
+        )
+        await cache.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        cache.release.set()
+        row = await harness.store.get_request_by_idempotency("tenant-dev", "cancel-after-complete")
+        assert row is not None
+        assert row.status == "succeeded"
+        assert row.attempts[0].outcome == "succeeded"
+        assert all(event.event_type != "attempt.cancelled" for event in row.events)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_before_attempt_finalizes_keyed_request() -> None:
+    async with make_harness() as harness:
+        original = harness.store.get_endpoint_facts
+        started = asyncio.Event()
+        blocker = asyncio.Event()
+
+        async def blocked_facts(*args: Any, **kwargs: Any) -> Any:
+            started.set()
+            await blocker.wait()
+            return await original(*args, **kwargs)
+
+        harness.store.get_endpoint_facts = blocked_facts
+        task = asyncio.create_task(
+            harness.service.generate(
+                auth=direct_auth(),
+                payload=GenerateRequest.model_validate(body()),
+                idempotency_key="cancel-before-attempt",
+                correlation_id="corr-cancel-before-attempt",
+                trace_id="trace-cancel-before-attempt",
+                admission_started=time.monotonic(),
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        blocker.set()
+        harness.store.get_endpoint_facts = original
+        row = await harness.store.get_request_by_idempotency("tenant-dev", "cancel-before-attempt")
+        assert row is not None
+        assert row.status == "failed"
+        assert row.failure_code == "cancelled"
+        replay = await harness.service.generate(
+            auth=direct_auth(),
+            payload=GenerateRequest.model_validate(body()),
+            idempotency_key="cancel-before-attempt",
+            correlation_id="corr-cancel-before-attempt-replay",
+            trace_id="trace-cancel-before-attempt-replay",
+            admission_started=time.monotonic(),
+        )
+        assert replay.status == "failed"
+
+
+class StaticHealth:
+    def __init__(self, ttfts: dict[str, float]) -> None:
+        self.ttfts = ttfts
+
+    async def snapshot(self, endpoint_id: str) -> HealthSnapshot:
+        return HealthSnapshot(endpoint_id=endpoint_id, rolling_ttft_ms=self.ttfts[endpoint_id])
+
+    async def acquire(self, endpoint_id: str) -> HealthDecision:
+        return HealthDecision(endpoint_id=endpoint_id, allowed=True)
+
+    async def record_success(self, endpoint_id: str, ttft_ms: float | None = None) -> None:
+        return None
+
+    async def record_provider_failure(self, endpoint_id: str, failure: Any) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_initial_ranking_uses_remaining_deadline() -> None:
+    health = StaticHealth({"low-cost-a": 800.0, "strong-b": 300.0, "private-c": 100.0})
+    provider = CountingAdapter(SimulatorAdapter())
+    async with make_harness(provider=provider, health=health) as harness:
+        original = harness.store.resolve_policy
+
+        async def slow_resolve(name: str, request_id: str) -> Any:
+            await asyncio.sleep(0.6)
+            return await original(name, request_id)
+
+        harness.store.resolve_policy = slow_resolve
+        async with harness.client() as client:
+            response = await post_generate(client, body(first_token_ms=1000), "remaining-deadline")
+            assert response.status_code == 200, response.text
+            assert response.json()["route"]["endpoint"] == "strong-b"
