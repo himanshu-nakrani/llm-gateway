@@ -14,7 +14,8 @@ type Props = {
   name: string;
   revision: PolicyRevision;
   revisions: PolicyRevision[];
-  onChanged: () => Promise<boolean>;
+  onChanged: (returnedRevision?: number) => Promise<boolean>;
+  onNotice: (notice: string | null) => void;
 };
 
 type Busy = "save" | "publish" | "rollback" | null;
@@ -184,6 +185,7 @@ export default function PolicyEditor({
   revision,
   revisions,
   onChanged,
+  onNotice,
 }: Props) {
   const [draft, setDraft] = useState<Draft>(() => toDraft(revision.document));
   const [cohortPercent, setCohortPercent] = useState(String(revision.cohort_percent));
@@ -206,7 +208,6 @@ export default function PolicyEditor({
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   async function completeMutation(
     kind: Exclude<Busy, null>,
@@ -214,15 +215,17 @@ export default function PolicyEditor({
   ): Promise<void> {
     setBusy(kind);
     setError(null);
-    setNotice(null);
+    onNotice(null);
     try {
       const payload = await operation();
-      const refreshed = await onChanged();
       const body =
         payload !== null && typeof payload === "object" && !Array.isArray(payload)
           ? (payload as Record<string, unknown>)
           : {};
       const returnedRevision = body.revision ?? body.new_revision ?? body.policy_revision;
+      const refreshed = await onChanged(
+        typeof returnedRevision === "number" ? returnedRevision : undefined,
+      );
       const correlationId = body.correlation_id;
       const action =
         kind === "save" ? "Revision save" : kind === "publish" ? "Cohort publish" : "Rollback";
@@ -232,7 +235,7 @@ export default function PolicyEditor({
         typeof correlationId === "string" ? `Correlation ID: ${correlationId}.` : "",
         refreshed ? "Policy list refreshed." : "The policy list refresh failed; see the panel error.",
       ].filter(Boolean);
-      setNotice(details.join(" "));
+      onNotice(details.join(" "));
     } catch (cause) {
       setError(getErrorMessage(cause));
     } finally {
@@ -246,7 +249,7 @@ export default function PolicyEditor({
     try {
       document = buildDocument(draft);
     } catch (cause) {
-      setNotice(null);
+      onNotice(null);
       setError(getErrorMessage(cause));
       return;
     }
@@ -283,14 +286,14 @@ export default function PolicyEditor({
         integer: true,
       });
     } catch (cause) {
-      setNotice(null);
+      onNotice(null);
       setError(getErrorMessage(cause));
       return;
     }
 
     if (cohort === 100) {
       setError(null);
-      setNotice(null);
+      onNotice(null);
       setConfirmation({ kind: "publish", target: revision.revision, cohort });
       return;
     }
@@ -315,7 +318,7 @@ export default function PolicyEditor({
       return;
     }
     setError(null);
-    setNotice(null);
+    onNotice(null);
     setConfirmation({ kind: "rollback", target: activateRevision });
   }
 
@@ -346,7 +349,6 @@ export default function PolicyEditor({
       </div>
 
       {error ? <div className="alert error" role="alert">{error}</div> : null}
-      {notice ? <div className="alert success" role="status">{notice}</div> : null}
 
       <form onSubmit={save}>
         <fieldset disabled={busy !== null}>

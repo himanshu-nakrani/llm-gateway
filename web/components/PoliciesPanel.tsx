@@ -21,10 +21,17 @@ export default function PoliciesPanel({
 }: Props) {
   const [nameChoice, setNameChoice] = useState("");
   const [revisionChoice, setRevisionChoice] = useState<number | null>(null);
+  const [mutationNotice, setMutationNotice] = useState<string | null>(null);
   const policy = policies.find((item) => item.name === nameChoice) ?? policies[0];
   const revision =
     policy?.revisions.find((item) => item.revision === revisionChoice) ??
     policy?.revisions[0];
+
+  async function handleChanged(returnedRevision?: number): Promise<boolean> {
+    const refreshed = await onRefresh();
+    if (returnedRevision !== undefined) setRevisionChoice(returnedRevision);
+    return refreshed;
+  }
 
   return (
     <section id="policies" className="panel" aria-labelledby="policies-title">
@@ -42,6 +49,7 @@ export default function PoliciesPanel({
           type="button"
           className="button secondary"
           onClick={() => {
+            setMutationNotice(null);
             void onRefresh();
           }}
           disabled={loading}
@@ -69,6 +77,7 @@ export default function PoliciesPanel({
               <select
                 value={policy.name}
                 onChange={(event) => {
+                  setMutationNotice(null);
                   setNameChoice(event.target.value);
                   setRevisionChoice(null);
                 }}
@@ -82,7 +91,10 @@ export default function PoliciesPanel({
               Editing revision
               <select
                 value={revision.revision}
-                onChange={(event) => setRevisionChoice(Number(event.target.value))}
+                onChange={(event) => {
+                  setMutationNotice(null);
+                  setRevisionChoice(Number(event.target.value));
+                }}
               >
                 {policy.revisions.map((item) => (
                   <option key={item.revision} value={item.revision}>
@@ -131,7 +143,10 @@ export default function PoliciesPanel({
                         <button
                           type="button"
                           className="button secondary small-button"
-                          onClick={() => setRevisionChoice(item.revision)}
+                          onClick={() => {
+                            setMutationNotice(null);
+                            setRevisionChoice(item.revision);
+                          }}
                         >
                           Inspect / edit
                         </button>
@@ -143,12 +158,19 @@ export default function PoliciesPanel({
             </div>
           </section>
 
+          {mutationNotice ? (
+            <div className="alert success policy-mutation-notice" role="status">
+              {mutationNotice}
+            </div>
+          ) : null}
+
           <PolicyEditor
             key={`policy-editor:${policy.name}:${revision.revision}`}
             name={policy.name}
             revision={revision}
             revisions={policy.revisions}
-            onChanged={onRefresh}
+            onChanged={handleChanged}
+            onNotice={setMutationNotice}
           />
 
           <PolicyDiff
