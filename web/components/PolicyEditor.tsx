@@ -19,6 +19,10 @@ type Props = {
 
 type Busy = "save" | "publish" | "rollback" | null;
 
+type Confirmation =
+  | { kind: "publish"; target: number; cohort: number }
+  | { kind: "rollback"; target: number };
+
 type QualityFloorDraft = {
   taskType: string;
   floor: string;
@@ -183,15 +187,23 @@ export default function PolicyEditor({
 }: Props) {
   const [draft, setDraft] = useState<Draft>(() => toDraft(revision.document));
   const [cohortPercent, setCohortPercent] = useState(String(revision.cohort_percent));
-  const earlierRevisions = revisions.filter((item) => item.revision < revision.revision);
+  const currentRevision = revisions.find((item) => item.is_current) ?? revision;
+  const rollbackRevisions = revisions
+    .filter((item) => item.revision < currentRevision.revision && !item.is_current)
+    .sort((left, right) => right.revision - left.revision);
   const latestRevision = revisions.reduce(
     (latest, item) => Math.max(latest, item.revision),
     revision.revision,
   );
   const deploymentVersion = revisions[0]?.deployment_version ?? revision.deployment_version;
-  const [rollbackTarget, setRollbackTarget] = useState(() =>
-    String(earlierRevisions[0]?.revision ?? ""),
-  );
+  const [rollbackTarget, setRollbackTarget] = useState("");
+  const selectedRollbackTarget = rollbackRevisions.some(
+    (item) => String(item.revision) === rollbackTarget,
+  )
+    ? rollbackTarget
+    : String(rollbackRevisions[0]?.revision ?? "");
+  const isFullTraffic = cohortPercent.trim() !== "" && Number(cohortPercent) === 100;
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -249,6 +261,18 @@ export default function PolicyEditor({
     );
   }
 
+  async function performPublish(cohort: number): Promise<void> {
+    await completeMutation("publish", () =>
+      consoleApi.updatePolicy(name, {
+        document: revision.document,
+        base_revision: latestRevision,
+        base_deployment_version: deploymentVersion,
+        cohort_percent: cohort,
+        activate_revision: revision.revision,
+      }),
+    );
+  }
+
   async function publish(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     let cohort: number;
@@ -264,34 +288,46 @@ export default function PolicyEditor({
       return;
     }
 
-    await completeMutation("publish", () =>
-      consoleApi.updatePolicy(name, {
-        document: revision.document,
-        base_revision: latestRevision,
+    if (cohort === 100) {
+      setError(null);
+      setNotice(null);
+      setConfirmation({ kind: "publish", target: revision.revision, cohort });
+      return;
+    }
+    await performPublish(cohort);
+  }
+
+  async function performRollback(activateRevision: number): Promise<void> {
+    await completeMutation("rollback", () =>
+      consoleApi.rollbackPolicy(name, {
+        activate_revision: activateRevision,
+        base_revision: currentRevision.revision,
         base_deployment_version: deploymentVersion,
-        cohort_percent: cohort,
-        activate_revision: revision.revision,
       }),
     );
   }
 
   async function rollback(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    const activateRevision = Number(rollbackTarget);
-    if (!Number.isInteger(activateRevision)) {
+    const activateRevision = Number(selectedRollbackTarget);
+    if (!rollbackRevisions.some((item) => item.revision === activateRevision)) {
       setError("Choose an earlier stored revision to activate.");
       return;
     }
-    const currentRevision =
-      revisions.find((item) => item.is_current)?.revision ?? revision.revision;
+    setError(null);
+    setNotice(null);
+    setConfirmation({ kind: "rollback", target: activateRevision });
+  }
 
-    await completeMutation("rollback", () =>
-      consoleApi.rollbackPolicy(name, {
-        activate_revision: activateRevision,
-        base_revision: currentRevision,
-        base_deployment_version: deploymentVersion,
-      }),
-    );
+  async function confirmMutation(): Promise<void> {
+    const pending = confirmation;
+    if (!pending) return;
+    setConfirmation(null);
+    if (pending.kind === "publish") {
+      await performPublish(pending.cohort);
+    } else {
+      await performRollback(pending.target);
+    }
   }
 
   return (
@@ -621,8 +657,16 @@ export default function PolicyEditor({
               required
             />
           </label>
-          <button type="submit" className="button secondary" disabled={busy !== null}>
-            {busy === "publish" ? "Publishing…" : `Publish r${revision.revision}`}
+          <button
+            type="submit"
+            className={`button ${isFullTraffic ? "danger" : "secondary"}`}
+            disabled={busy !== null}
+          >
+            {busy === "publish"
+              ? "Publishing…"
+              : isFullTraffic
+                ? `Activate r${revision.revision} for all traffic`
+                : `Publish r${revision.revision}`}
           </button>
         </form>
 
@@ -632,25 +676,25 @@ export default function PolicyEditor({
             New requests use the activated revision; in-flight requests remain pinned
             to the revision recorded at admission.
           </p>
-          {earlierRevisions.length > 0 ? (
+          {rollbackRevisions.length > 0 ? (
             <>
               <label>
                 Revision to activate
                 <select
-                  value={rollbackTarget}
+                  value={selectedRollbackTarget}
                   onChange={(event) => setRollbackTarget(event.target.value)}
                   disabled={busy !== null}
                   required
                 >
-                  {earlierRevisions.map((item) => (
+                  {rollbackRevisions.map((item) => (
                     <option key={item.revision} value={item.revision}>
-                      r{item.revision}{item.is_current ? " (current)" : ""}
+                      r{item.revision}
                     </option>
                   ))}
                 </select>
               </label>
-              <button type="submit" className="button danger" disabled={busy !== null}>
-                {busy === "rollback" ? "Rolling back…" : "Rollback"}
+              <button type="submit" className="button danger secondary" disabled={busy !== null}>
+                {busy === "rollback" ? "Rolling back…" : "Review rollback"}
               </button>
             </>
           ) : (
@@ -658,6 +702,45 @@ export default function PolicyEditor({
           )}
         </form>
       </div>
+
+      {confirmation ? (
+        <div className="mutation-confirmation" role="alert" aria-live="assertive">
+          <div>
+            <h4>
+              {confirmation.kind === "publish"
+                ? `Activate r${confirmation.target} for all traffic?`
+                : `Roll back ${name} to r${confirmation.target}?`}
+            </h4>
+            <p>
+              {confirmation.kind === "publish"
+                ? confirmation.target === currentRevision.revision
+                  ? `New requests for ${name} will continue to use current r${currentRevision.revision} at 100% cohort.`
+                  : `New requests for ${name} will use r${confirmation.target} at 100% cohort instead of current r${currentRevision.revision}.`
+                : `New requests for ${name} will use r${confirmation.target} instead of current r${currentRevision.revision}.`}{" "}
+              In-flight requests remain pinned to their admitted revision.
+            </p>
+          </div>
+          <div className="confirmation-actions">
+            <button
+              type="button"
+              className="button secondary"
+              autoFocus
+              onClick={() => setConfirmation(null)}
+              disabled={busy !== null}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="button danger"
+              onClick={() => void confirmMutation()}
+              disabled={busy !== null}
+            >
+              {confirmation.kind === "publish" ? "Confirm full activation" : "Confirm rollback"}
+            </button>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

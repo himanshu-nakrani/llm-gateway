@@ -837,6 +837,39 @@ input[readonly] {
   margin-bottom: 0;
 }
 
+.mutation-confirmation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.25rem;
+  margin: 0 1.25rem 1.25rem;
+  padding: 1rem;
+  border: 1px solid #e7b7bd;
+  border-radius: 12px;
+  background: #fff7f7;
+  box-shadow: 0 8px 22px rgb(180 35 53 / 7%);
+}
+
+.mutation-confirmation h4 {
+  margin-bottom: 0.35rem;
+  color: #8f1d2c;
+}
+
+.mutation-confirmation p {
+  max-width: 760px;
+  margin: 0;
+  color: #6f3740;
+  font-size: 0.84rem;
+}
+
+.confirmation-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.55rem;
+}
+
 .inline-fields {
   display: flex;
   flex-wrap: wrap;
@@ -1279,6 +1312,16 @@ input[readonly] {
   .mutation-grid {
     margin: 0 1rem 1rem;
     padding-inline: 0;
+  }
+
+  .mutation-confirmation {
+    align-items: stretch;
+    flex-direction: column;
+    margin-inline: 1rem;
+  }
+
+  .confirmation-actions {
+    justify-content: flex-start;
   }
 
   .request-form-label {
