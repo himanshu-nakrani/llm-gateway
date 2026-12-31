@@ -151,5 +151,5 @@ async def test_disconnect_closes_provider_iterator() -> None:
     provider = DisconnectTrackingAdapter()
     async with make_harness(provider=provider) as harness:
         await drive_disconnect(harness.app, body(stream=True), "disconnect-iterator-close")
-        assert provider.closed.is_set()
+        await asyncio.wait_for(provider.closed.wait(), timeout=5)
         assert provider.calls == 1

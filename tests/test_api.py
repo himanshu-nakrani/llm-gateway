@@ -125,7 +125,9 @@ def body(**overrides: Any) -> dict[str, Any]:
         "policy": "faq-public",
         "input": "How do I reset my password?",
         "max_output_tokens": 32,
-        "first_token_ms": 1500,
+        # Generous headroom for real-Postgres setup on slow/coverage runs.
+        # Deadline-specific tests always override this with an explicit budget.
+        "first_token_ms": 30_000,
         "stream": False,
         "data_class_hint": "public",
     }
