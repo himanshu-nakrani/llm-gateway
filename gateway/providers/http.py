@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import asdict
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from types import MappingProxyType
 from typing import Any, NoReturn
 from urllib.parse import quote
@@ -139,8 +142,22 @@ def _retry_after_header(response: httpx.Response) -> int | None:
     if value is None:
         return None
     try:
-        return int(float(value) * 1000)
-    except ValueError:
+        seconds = float(value)
+    except (ValueError, OverflowError):
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at is None:
+                return None
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0, int((retry_at.timestamp() - time.time()) * 1000))
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    try:
+        return int(seconds * 1000)
+    except OverflowError:
         return None
 
 
@@ -249,10 +266,16 @@ class HTTPProviderAdapter:
 
         try:
             payload = response.json()
+            if not isinstance(payload, Mapping):
+                raise TypeError
+            text = payload["text"]
+            finish_reason = payload.get("finish_reason", "stop")
+            if not isinstance(text, str) or not isinstance(finish_reason, str):
+                raise TypeError
             return ProviderResult(
-                text=str(payload["text"]),
+                text=text,
                 usage=_parse_usage(payload.get("usage")),
-                finish_reason=str(payload.get("finish_reason", "stop")),
+                finish_reason=finish_reason,
                 provider_request_id=payload.get("provider_request_id"),
             )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):

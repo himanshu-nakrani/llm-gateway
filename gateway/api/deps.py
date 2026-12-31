@@ -9,6 +9,7 @@ import redis.asyncio as redis
 
 from gateway.config import Settings, get_settings
 from gateway.db import create_engine, create_session_factory
+from gateway.migrate import apply_incremental_migrations
 from gateway.models import Base, utcnow
 from gateway.providers import HTTPProviderAdapter, SimulatorAdapter
 from gateway.security import Authenticator
@@ -34,6 +35,7 @@ class RuntimeResources:
         if self.settings.auto_migrate:
             async with self.engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
+            await apply_incremental_migrations(self.engine)
         if self.settings.seed_demo_data:
             await seed_database(self.sessions)
         await self.store.purge_expired_bodies(utcnow())

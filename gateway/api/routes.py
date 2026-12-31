@@ -53,15 +53,18 @@ async def generate(
     admission_started = time.monotonic()
     auth = await _auth(request)
     auth.require("generate")
-    if not payload.stream and (not idempotency_key or not idempotency_key.strip()):
+    normalized_idempotency_key = (
+        idempotency_key.strip() if idempotency_key is not None else None
+    ) or None
+    if not payload.stream and normalized_idempotency_key is None:
         raise APIError(400, "invalid_request", "Idempotency-Key is required for non-streaming requests")
-    if idempotency_key is not None and len(idempotency_key) > 255:
+    if normalized_idempotency_key is not None and len(normalized_idempotency_key) > 255:
         raise APIError(400, "invalid_request", "Idempotency-Key is too long")
 
     kwargs = {
         "auth": auth,
         "payload": payload,
-        "idempotency_key": idempotency_key.strip() if idempotency_key else None,
+        "idempotency_key": normalized_idempotency_key,
         "correlation_id": _correlation_id(request),
         "trace_id": _trace_id(request),
         "admission_started": admission_started,

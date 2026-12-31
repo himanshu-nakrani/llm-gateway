@@ -19,7 +19,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     });
   }
 
-  const text = await response.text();
+  let text: string;
+  try {
+    text = await response.text();
+  } catch {
+    throw new ConsoleApiError("The console API could not be reached.", {
+      code: "console_unreachable",
+    });
+  }
   let payload: unknown = null;
   if (text) {
     try {

@@ -72,7 +72,15 @@ async function gatewayFetch(
     );
   }
 
-  const text = await response.text();
+  let text: string;
+  try {
+    text = await response.text();
+  } catch {
+    throw new ConsoleApiError(
+      "The gateway could not be reached or did not respond in time.",
+      { status: 502, code: "gateway_unreachable" },
+    );
+  }
   let payload: unknown = null;
   if (text) {
     try {

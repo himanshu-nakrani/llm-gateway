@@ -13,7 +13,6 @@ their stored hashes without ever storing the plaintext credentials.
 
 from __future__ import annotations
 
-import hashlib
 import os
 from decimal import Decimal
 from typing import Any
@@ -33,6 +32,7 @@ from gateway.models import (
     Tenant,
     utcnow,
 )
+from gateway.security import AuthenticationError, hash_gateway_key
 
 _DEV_ONLY_GENERATE_DEFAULT = "dev-generate-key-0123456789abcdef0123456789abcdef"
 _DEV_ONLY_ADMIN_DEFAULT = "dev-admin-key-0123456789abcdef0123456789abcdef"
@@ -91,15 +91,22 @@ def _customer_policy() -> PolicyDocument:
     )
 
 
+def _hash_seed_credential(name: str, key: str) -> str:
+    try:
+        return hash_gateway_key(key)
+    except AuthenticationError as exc:
+        raise AuthenticationError(f"{name} is invalid: {exc}") from exc
+
+
 async def seed_database(bind: AsyncEngine | SessionFactory) -> None:
     """Insert or preserve local fixture rows in one Postgres transaction."""
 
     generate_key = os.environ.get("GATEWAY_GENERATE_KEY", _DEV_ONLY_GENERATE_DEFAULT)
     admin_key = os.environ.get("GATEWAY_ADMIN_KEY", _DEV_ONLY_ADMIN_DEFAULT)
+    generate_hash = _hash_seed_credential("GATEWAY_GENERATE_KEY", generate_key)
+    admin_hash = _hash_seed_credential("GATEWAY_ADMIN_KEY", admin_key)
     if generate_key == admin_key:
         raise ValueError("GATEWAY_GENERATE_KEY and GATEWAY_ADMIN_KEY must be distinct")
-    generate_hash = hashlib.sha256(generate_key.encode("utf-8")).hexdigest()
-    admin_hash = hashlib.sha256(admin_key.encode("utf-8")).hexdigest()
     sessions = session_factory_for(bind)
 
     async with sessions.begin() as session:

@@ -74,6 +74,7 @@ class AttemptView(APIModel):
 
 class RequestView(APIModel):
     request_id: str
+    tenant_id: str
     policy: str
     policy_revision: int
     task_type: str
@@ -97,6 +98,7 @@ class PolicyView(APIModel):
     cohort_percent: int
     is_current: bool
     deployment_version: int
+    created_by: str
     created_at: datetime | None = None
 
 

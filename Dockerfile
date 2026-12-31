@@ -7,6 +7,7 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY gateway ./gateway
 COPY simulator ./simulator
+COPY migrations ./migrations
 RUN pip install --no-cache-dir .
 
 EXPOSE 8000

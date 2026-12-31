@@ -321,6 +321,8 @@ class GatewayService:
         trace_id: str,
         admission_started: float | None = None,
     ) -> tuple[Request | None, _RequestState | None]:
+        if idempotency_key is not None:
+            idempotency_key = idempotency_key.strip() or None
         started = time.monotonic() if admission_started is None else admission_started
         auth.require("generate")
         body_hash = _body_hash(payload)
@@ -571,6 +573,9 @@ class GatewayService:
                 policy=state.policy,
                 data_class=state.eligibility.data_class,
                 eligible_endpoint_ids=eligible_ids,
+                eligible_endpoints=[
+                    fact.endpoint for fact in state.eligibility.eligible
+                ],
             )
             try:
                 async with asyncio.timeout(self._remaining_seconds(state)):
@@ -694,6 +699,9 @@ class GatewayService:
     ) -> None:
         """Release an unused reservation and terminally record its attempt."""
 
+        # Acquisition may have committed just before the deadline expired.
+        # Release that owned probe before marking health handling complete.
+        await self._release_abandoned_probe(attempt)
         await self.ledger.void(attempt_id=attempt.attempt_id, reason=reason)
         if state.settled_total is None:
             state.settled_total = _ZERO
@@ -922,6 +930,17 @@ class GatewayService:
             await self.health.release_probe(
                 attempt.fact.endpoint.id, owner_id=attempt.attempt_id
             )
+
+    async def _close_provider_stream(self, stream: Any) -> None:
+        close = getattr(stream, "aclose", None)
+        if not callable(close):
+            return
+        try:
+            with anyio.CancelScope(shield=True):
+                await close()
+        except Exception:
+            # Provider cleanup must not replace an already determined outcome.
+            logger.warning("provider stream cleanup failed", exc_info=True)
 
     def _refresh_usage(self, state: _RequestState, row: Request) -> None:
         totals = _usage_totals(row)
@@ -1700,24 +1719,28 @@ class GatewayService:
                 usage: Usage | None = None
                 finish_reason: str | None = None
                 ttft_ms: int | None = None
+                provider_stream = self.provider.stream(
+                    attempt.fact.endpoint,
+                    state.payload,
+                    self._remaining_ms(state),
+                )
                 try:
-                    async for chunk in self.provider.stream(
-                        attempt.fact.endpoint,
-                        state.payload,
-                        self._remaining_ms(state),
-                    ):
-                        if chunk.text:
-                            if not visible:
-                                ttft_ms = int((time.monotonic() - attempt.started) * 1000)
-                            visible = True
-                            state.output_parts.append(chunk.text)
-                            yield self._sse(state, "token", {"text": chunk.text})
-                        if chunk.usage is not None:
-                            usage = chunk.usage
-                        if chunk.finish_reason is not None:
-                            finish_reason = chunk.finish_reason
-                            state.finish_reason = finish_reason
-                            break
+                    try:
+                        async for chunk in provider_stream:
+                            if chunk.text:
+                                if not visible:
+                                    ttft_ms = int((time.monotonic() - attempt.started) * 1000)
+                                visible = True
+                                state.output_parts.append(chunk.text)
+                                yield self._sse(state, "token", {"text": chunk.text})
+                            if chunk.usage is not None:
+                                usage = chunk.usage
+                            if chunk.finish_reason is not None:
+                                finish_reason = chunk.finish_reason
+                                state.finish_reason = finish_reason
+                                break
+                    finally:
+                        await self._close_provider_stream(provider_stream)
                     if finish_reason is None:
                         raise ProviderFailure(
                             "provider_disconnected",
@@ -1985,6 +2008,7 @@ class GatewayService:
         ]
         return RequestView(
             request_id=row.id,
+            tenant_id=row.tenant_id,
             policy=row.policy_name,
             policy_revision=row.policy_revision,
             task_type=row.task_type,
@@ -2048,6 +2072,7 @@ class GatewayService:
                     cohort_percent=row.cohort_percent,
                     is_current=row.is_current,
                     deployment_version=row.deployment_version,
+                    created_by=row.created_by,
                     created_at=row.created_at,
                 )
                 for row in rows
@@ -2058,12 +2083,21 @@ class GatewayService:
         self, *, auth: AuthContext, name: str, payload: PolicyWriteRequest
     ) -> PolicyWriteResponse:
         auth.require("admin")
+        # Document-only edits do not consume the deployment optimistic lock.
+        # Creating the first revision still initializes deployment state.
+        changes_deployment = (
+            payload.base_revision == 0
+            or payload.cohort_percent is not None
+            or payload.activate_revision is not None
+        )
         try:
             row = await self.store.publish_policy(
                 name=name,
                 document=payload.document,
                 base_revision=payload.base_revision,
-                base_deployment_version=payload.base_deployment_version,
+                base_deployment_version=(
+                    payload.base_deployment_version if changes_deployment else None
+                ),
                 cohort_percent=payload.cohort_percent,
                 activate_revision=payload.activate_revision,
                 actor_id=auth.key_id,

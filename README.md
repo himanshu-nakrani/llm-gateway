@@ -61,7 +61,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-Compose starts Postgres 16, Redis 7, the provider simulator, the FastAPI gateway, and the Next.js console. It enables demo seeds and automatic schema creation for local development.
+Compose starts Postgres 16, Redis 7, the provider simulator, the FastAPI gateway, and the Next.js console. It enables demo seeds, automatic schema creation, and idempotent incremental migrations for local development. `AUTO_MIGRATE` and `SEED_DEMO_DATA` can be overridden through `.env`.
 
 | Surface | Address | Purpose |
 | --- | --- | --- |
@@ -98,7 +98,7 @@ curl -sS -X POST http://localhost:8000/v1/generate \
   }'
 ```
 
-Use a fresh idempotency key for each new logical request. Reusing a key replays the original result rather than dispatching another completion. **Non-streaming requests require `Idempotency-Key`; streaming requests accept it optionally. Keys may contain at most 255 characters.**
+Use a fresh idempotency key for each new logical request. Reusing a key replays the original result rather than dispatching another completion. **Non-streaming requests require a nonblank `Idempotency-Key`; streaming requests accept it optionally. Blank streaming keys are treated as absent, and keys may contain at most 255 characters after trimming.**
 
 A generation response includes:
 
@@ -164,7 +164,7 @@ set -a; source .env; set +a
 .venv/bin/uvicorn gateway.api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-`gateway.bootstrap` explicitly runs startup migration/seed work and shuts down. It is optional when `AUTO_MIGRATE=true` and `SEED_DEMO_DATA=true`, because application startup performs the same idempotent work.
+`gateway.bootstrap` explicitly runs startup schema/seed work and shuts down. It is optional when `AUTO_MIGRATE=true` and `SEED_DEMO_DATA=true`, because application startup performs the same idempotent work. Automatic startup creates missing tables and then applies the incremental migrations, so existing tables receive newly added columns too.
 
 The `source` step is required for credential overrides: the seeder reads `GATEWAY_GENERATE_KEY` and `GATEWAY_ADMIN_KEY` directly from `os.environ`. Export them before **every** process that can seed, including `gateway.bootstrap` and `uvicorn` when `SEED_DEMO_DATA=true`. Without that export, the seeder uses its public development defaults even if different values are present in `.env`.
 
@@ -215,7 +215,7 @@ Most `Settings` fields are read by Pydantic from process environment variables a
 | `SIMULATOR_ENABLED` | `true` | Enables the in-process simulator when no HTTP simulator URL is set |
 | `SIMULATOR_BASE_URL` | Unset | Selects the HTTP provider adapter for the standalone simulator |
 | `QUOTA_ENABLED` | `true`; `false` in `.env.example` | Enables fail-closed Redis quota enforcement |
-| `AUTO_MIGRATE` | `true` | Runs SQLAlchemy `create_all` at startup; disable for managed deployments |
+| `AUTO_MIGRATE` | `true` | Creates missing tables and applies idempotent incremental migrations at startup; disable for managed deployments |
 | `SEED_DEMO_DATA` | `false`; `true` in `.env.example` and Compose | Inserts idempotent local fixtures without resetting budgets or rewriting policies |
 | `OPERATOR_ELEVATION_TTL_SECONDS` | `300` | TTL metadata recorded for audited operator elevation |
 | `BODY_LOG_TTL_SECONDS` | `86400` | Retention for exact replay and opt-in debug response bodies |
@@ -230,8 +230,8 @@ The console uses separate server-only variables: `GATEWAY_BASE_URL`, `GATEWAY_AD
 | Method and path | Access | Purpose |
 | --- | --- | --- |
 | `POST /v1/generate` | `generate` scope | Validate, route, reserve, dispatch, stream, and settle |
-| `GET /v1/requests/{id}` | Owning `generate` key, or audited admin elevation | Read the stored request, decision, attempts, and usage |
-| `GET /v1/policies` | `admin` scope | List immutable policy revisions and deployment state |
+| `GET /v1/requests/{id}` | Owning `generate` key, or audited admin elevation | Read the stored request, tenant, decision, attempts, and usage |
+| `GET /v1/policies` | `admin` scope | List immutable policy revisions, creators, and deployment state |
 | `PUT /v1/policies/{name}` | `admin` scope | Save a revision or explicitly deploy an existing revision |
 | `POST /v1/policies/{name}/rollback` | `admin` scope | Activate an earlier revision for new requests |
 | `GET /v1/ops/aggregates` | `generate` for own tenant; `admin` for cross-tenant queries | Derive request, cache, latency, settled-spend, and held-spend aggregates |
@@ -353,7 +353,7 @@ Tests use the deterministic simulator and explicit fault injection; no live-prov
 
 1. Replace all development credentials with distinct, high-entropy values and protect them with your secret manager.
 2. Disable `SEED_DEMO_DATA` outside local development.
-3. Disable `AUTO_MIGRATE` when using a managed migration process. Apply `migrations/001_initial.sql`, `migrations/002_separate_replay_bodies.sql`, then `migrations/003_policy_deployment_version.sql` in order. The second migration records a marker so reruns do not overwrite newer split-body data; the third adds the policy deployment concurrency version.
+3. Disable `AUTO_MIGRATE` when using a managed migration process. Apply `migrations/001_initial.sql`, `migrations/002_separate_replay_bodies.sql`, then `migrations/003_policy_deployment_version.sql` in order. The second migration also upgrades columns added to early `001` schemas, records a marker, and preserves existing split replay/debug bodies on reruns; the third adds the policy deployment concurrency version. The gateway image includes these scripts, and automatic startup applies the incremental scripts after creating missing tables.
 4. Restrict network access to Postgres and Redis, terminate TLS at the public edge, and put the operations console behind operator authentication.
 5. Add separate dependency-readiness checks; `/healthz` only reports process liveness.
 6. Decide calendar budget-reset and overage-approval behavior for your deployment. The seed contains a single `monthly` budget row and is not an invoicing system.

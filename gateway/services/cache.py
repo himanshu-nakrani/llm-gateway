@@ -76,23 +76,50 @@ def _decode_entry(raw: Any) -> CacheEntry | None:
         if not isinstance(raw, str):
             return None
         payload = json.loads(raw)
-        if payload.get("version") != _CACHE_FORMAT_VERSION:
+        if not isinstance(payload, dict):
+            return None
+        version = payload.get("version")
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version != _CACHE_FORMAT_VERSION
+        ):
             return None
         body = payload["entry"]
+        if not isinstance(body, dict):
+            return None
         usage = body["usage"]
+        if not isinstance(usage, dict):
+            return None
+        input_tokens = usage["input_tokens"]
+        output_tokens = usage["output_tokens"]
+        if any(
+            isinstance(count, bool) or not isinstance(count, int) or count < 0
+            for count in (input_tokens, output_tokens)
+        ):
+            return None
         entry = CacheEntry(
             tenant_id=body["tenant_id"],
             endpoint_id=body["endpoint_id"],
             request_hash=body["request_hash"],
             output=body["output"],
             usage=Usage(
-                input_tokens=usage["input_tokens"],
-                output_tokens=usage["output_tokens"],
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
             ),
             data_version=body["data_version"],
             finish_reason=body["finish_reason"],
         )
-        if not entry.tenant_id or not entry.request_hash or not isinstance(entry.output, str):
+        if (
+            not isinstance(entry.tenant_id, str)
+            or not entry.tenant_id
+            or not isinstance(entry.endpoint_id, str)
+            or not isinstance(entry.request_hash, str)
+            or not entry.request_hash
+            or not isinstance(entry.output, str)
+            or not isinstance(entry.data_version, str)
+            or not isinstance(entry.finish_reason, str)
+        ):
             return None
         return entry
     except (

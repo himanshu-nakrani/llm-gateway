@@ -28,6 +28,21 @@ def _error_payload(request: Request, code: str, message: str, reasons: list[Any]
     }
 
 
+def _observability_headers(request: Request) -> dict[str, str]:
+    return {
+        "X-Correlation-ID": request.state.correlation_id,
+        "X-Trace-ID": request.state.trace_id,
+    }
+
+
+def _valid_trace_id(trace_id: str) -> bool:
+    return (
+        0 < len(trace_id) <= 64
+        and bool(trace_id.strip())
+        and all(character.isprintable() for character in trace_id)
+    )
+
+
 def create_app(service: Any | None = None, authenticator: Authenticator | None = None) -> FastAPI:
     if service is None or authenticator is None:
         if service is not None or authenticator is not None:
@@ -56,10 +71,21 @@ def create_app(service: Any | None = None, authenticator: Authenticator | None =
         # Correlation IDs identify one admission and are unique in Postgres;
         # never let a reused client header collapse two distinct requests.
         request.state.correlation_id = f"corr_{uuid4().hex}"
-        request.state.trace_id = request.headers.get("X-Trace-ID") or f"trace_{uuid4().hex}"
+        trace_id = request.headers.get("X-Trace-ID")
+        if trace_id is not None and not _valid_trace_id(trace_id):
+            request.state.trace_id = f"trace_{uuid4().hex}"
+            return JSONResponse(
+                status_code=400,
+                content=_error_payload(
+                    request,
+                    "invalid_request",
+                    "X-Trace-ID must be a non-blank printable value of at most 64 characters",
+                ),
+                headers=_observability_headers(request),
+            )
+        request.state.trace_id = trace_id or f"trace_{uuid4().hex}"
         response = await call_next(request)
-        response.headers["X-Correlation-ID"] = request.state.correlation_id
-        response.headers["X-Trace-ID"] = request.state.trace_id
+        response.headers.update(_observability_headers(request))
         return response
 
     @app.exception_handler(APIError)
@@ -136,9 +162,14 @@ def create_app(service: Any | None = None, authenticator: Authenticator | None =
     @app.exception_handler(Exception)
     async def unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
         logger.exception("unhandled gateway error", exc_info=exc)
+        if not hasattr(request.state, "correlation_id"):
+            request.state.correlation_id = f"corr_{uuid4().hex}"
+        if not hasattr(request.state, "trace_id"):
+            request.state.trace_id = f"trace_{uuid4().hex}"
         return JSONResponse(
             status_code=500,
             content=_error_payload(request, "internal_error", "internal gateway error"),
+            headers=_observability_headers(request),
         )
 
     @app.get("/healthz", tags=["system"])

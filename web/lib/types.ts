@@ -44,7 +44,7 @@ export interface Policy {
 export interface PolicyUpdate {
   document: PolicyDocument;
   base_revision: number;
-  base_deployment_version: number;
+  base_deployment_version?: number;
   cohort_percent: number | null;
   activate_revision: number | null;
 }

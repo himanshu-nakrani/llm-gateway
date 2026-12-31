@@ -242,8 +242,7 @@ export default function PolicyEditor({
     await completeMutation("save", () =>
       consoleApi.updatePolicy(name, {
         document,
-        base_revision: revision.revision,
-        base_deployment_version: deploymentVersion,
+        base_revision: latestRevision,
         cohort_percent: null,
         activate_revision: null,
       }),
@@ -301,12 +300,12 @@ export default function PolicyEditor({
         <div>
           <h3 id="editor-title">Full policy editor</h3>
           <p className="muted">
-            Editing stored r{revision.revision}. Document and deployment versions protect
-            against silently overwriting a newer edit or activation.
+            Editing stored r{revision.revision}. Document revisions protect against
+            silently overwriting a newer edit; deployment mutations use a separate check.
           </p>
         </div>
         <span className="badge">
-          base r{revision.revision} · deployment v{deploymentVersion}
+          base r{latestRevision} · deployment v{deploymentVersion}
         </span>
       </div>
 
@@ -598,7 +597,7 @@ export default function PolicyEditor({
             {busy === "save" ? "Saving…" : "Save as new revision"}
           </button>
           <span className="muted small">
-            Submits document + base_revision + base_deployment_version; cohort and activation stay null.
+            Submits document + latest base_revision; cohort, activation, and deployment version stay unset.
           </span>
         </div>
       </form>

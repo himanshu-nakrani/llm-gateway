@@ -41,9 +41,9 @@ services:
       GATEWAY_GENERATE_KEY: ${GATEWAY_GENERATE_KEY:-dev-generate-key-0123456789abcdef0123456789abcdef}
       GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:-dev-admin-key-0123456789abcdef0123456789abcdef}
       SIMULATOR_BASE_URL: http://simulator:8001
-      QUOTA_ENABLED: "true"
-      AUTO_MIGRATE: "true"
-      SEED_DEMO_DATA: "true"
+      QUOTA_ENABLED: "${QUOTA_ENABLED:-true}"
+      AUTO_MIGRATE: "${AUTO_MIGRATE:-true}"
+      SEED_DEMO_DATA: "${SEED_DEMO_DATA:-true}"
     ports:
       - "8000:8000"
     depends_on:
