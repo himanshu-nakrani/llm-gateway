@@ -119,16 +119,22 @@ export default function PoliciesPanel({
                 <p className="muted">Select any immutable revision to inspect or edit.</p>
               </div>
             </div>
-            <div className="table-scroll">
+            <div
+              className="table-scroll"
+              tabIndex={0}
+              role="region"
+              aria-label="Stored policy revision history"
+            >
               <table>
+                <caption className="sr-only">Immutable revisions for the selected policy.</caption>
                 <thead>
                   <tr>
-                    <th>Revision</th>
-                    <th>Status</th>
-                    <th>Cohort</th>
-                    <th>Created</th>
-                    <th>Created by</th>
-                    <th>Action</th>
+                    <th scope="col">Revision</th>
+                    <th scope="col">Status</th>
+                    <th scope="col" className="numeric">Cohort</th>
+                    <th scope="col">Created (UTC)</th>
+                    <th scope="col">Created by</th>
+                    <th scope="col">Action</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -136,7 +142,7 @@ export default function PoliciesPanel({
                     <tr key={item.revision} className={item.revision === revision.revision ? "selected-row" : ""}>
                       <td className="strong">r{item.revision}</td>
                       <td>{item.is_current ? "Current" : "Stored"}</td>
-                      <td>{formatNumber(item.cohort_percent)}%</td>
+                      <td className="numeric">{formatNumber(item.cohort_percent)}%</td>
                       <td>{formatDate(item.created_at)}</td>
                       <td>{item.created_by ?? "—"}</td>
                       <td>

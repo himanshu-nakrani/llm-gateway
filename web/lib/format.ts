@@ -28,11 +28,11 @@ export function formatDate(value: string | undefined): string {
   if (!value) return "—";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat("en-US", {
+  return `${new Intl.DateTimeFormat("en-US", {
     dateStyle: "medium",
     timeStyle: "short",
     timeZone: "UTC",
-  }).format(date);
+  }).format(date)} UTC`;
 }
 
 export function displayValue(value: string | number | null | undefined): string {

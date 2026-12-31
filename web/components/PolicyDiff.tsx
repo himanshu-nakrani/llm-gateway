@@ -111,13 +111,21 @@ export default function PolicyDiff({ revisions, selectedRevision }: Props) {
       {rows.length === 0 ? (
         <div className="state compact">These revisions have identical policy documents.</div>
       ) : (
-        <div className="table-scroll">
+        <div
+          className="table-scroll"
+          tabIndex={0}
+          role="region"
+          aria-label={`Policy document diff from r${from.revision} to r${to.revision}`}
+        >
           <table className="diff-table">
+            <caption className="sr-only">
+              Field-by-field policy document changes from revision {from.revision} to revision {to.revision}.
+            </caption>
             <thead>
               <tr>
-                <th>Field</th>
-                <th>r{from.revision}</th>
-                <th>r{to.revision}</th>
+                <th scope="col">Field</th>
+                <th scope="col">r{from.revision}</th>
+                <th scope="col">r{to.revision}</th>
               </tr>
             </thead>
             <tbody>
