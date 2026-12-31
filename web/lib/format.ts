@@ -10,7 +10,18 @@ export function formatNumber(value: number | null | undefined): string {
 
 export function formatMoney(value: string | undefined): string {
   if (!value) return "—";
-  return value.startsWith("$") ? value : `$${value}`;
+  const raw = value.trim().replace(/^\$/, "");
+  if (!raw) return "—";
+  const match = raw.match(/^([+-]?)(\d*)(?:\.(\d*))?$/);
+  if (!match || (!match[2] && !match[3])) {
+    return value.startsWith("$") ? value : `$${value}`;
+  }
+
+  const sign = match[1] === "-" ? "-" : "";
+  const integer = (match[2] || "0").replace(/^0+(?=\d)/, "");
+  const groupedInteger = integer.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const fraction = (match[3] ?? "").replace(/0+$/, "").padEnd(2, "0");
+  return `${sign}$${groupedInteger}${fraction ? `.${fraction}` : ""}`;
 }
 
 export function formatDate(value: string | undefined): string {

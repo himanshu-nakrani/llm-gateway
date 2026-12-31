@@ -599,10 +599,29 @@ tbody tr:hover {
   white-space: nowrap;
 }
 
-.badge.current {
+.badge.current,
+.badge.success {
   border-color: #9ed4bd;
   background: #e9f8f1;
   color: #11603f;
+}
+
+.badge.danger {
+  border-color: #f1b7bf;
+  background: #fff1f2;
+  color: #8f1d2c;
+}
+
+.badge.warning {
+  border-color: #ead29a;
+  background: #fff8e7;
+  color: #875f12;
+}
+
+.status-badge {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .policy-workspace,
@@ -849,6 +868,32 @@ input[readonly] {
 .request-form {
   max-width: 760px;
   margin-bottom: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-muted);
+}
+
+.request-form-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.45rem;
+}
+
+.request-form-label label {
+  margin: 0;
+}
+
+.field-hint {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 400;
+}
+
+.request-form-hint {
+  margin: 0.55rem 0 0;
 }
 
 .request-form-row {
@@ -858,10 +903,12 @@ input[readonly] {
 
 .request-form-row input {
   flex: 1;
+  background: var(--surface);
 }
 
 .record-title {
   align-items: center;
+  gap: 1rem;
   padding-bottom: 0.75rem;
   border-bottom: 1px solid var(--border);
 }
@@ -869,6 +916,23 @@ input[readonly] {
 .record-title h3,
 .record-title p {
   margin-bottom: 0;
+}
+
+.record-identity {
+  min-width: 0;
+}
+
+.record-identity h3 code {
+  font-size: 0.95rem;
+  overflow-wrap: anywhere;
+}
+
+.record-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.55rem;
 }
 
 .definition-grid {
@@ -953,10 +1017,20 @@ input[readonly] {
 }
 
 .raw-record summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
   padding: 0.75rem 1rem;
   color: #33425a;
   font-weight: 700;
   cursor: pointer;
+}
+
+.summary-hint {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 400;
 }
 
 .raw-record pre {
@@ -1207,8 +1281,24 @@ input[readonly] {
     padding-inline: 0;
   }
 
+  .request-form-label {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+
   .request-form-row {
     flex-direction: column;
+  }
+
+  .record-title {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .record-actions {
+    width: 100%;
+    justify-content: space-between;
   }
 
   .definition-grid {

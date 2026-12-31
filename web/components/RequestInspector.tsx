@@ -7,6 +7,16 @@ import { displayValue, formatMoney, formatNumber } from "@/lib/format";
 import { normalizeRequest } from "@/lib/normalize";
 import type { RequestRecord } from "@/lib/types";
 
+function statusTone(value: string | undefined): string {
+  const status = value?.toLowerCase() ?? "";
+  if (["succeeded", "completed", "settled"].includes(status)) return "success";
+  if (["failed", "interrupted", "cancelled", "error"].includes(status)) return "danger";
+  if (["pending", "held", "running", "reserved", "reconciliation_required"].includes(status)) {
+    return "warning";
+  }
+  return "";
+}
+
 export default function RequestInspector() {
   const [requestId, setRequestId] = useState("");
   const [record, setRecord] = useState<RequestRecord | null>(null);
@@ -32,7 +42,7 @@ export default function RequestInspector() {
   }
 
   return (
-    <section id="requests" className="panel" aria-labelledby="requests-title">
+    <section id="requests" className="panel" aria-labelledby="requests-title" aria-busy={loading}>
       <div className="panel-heading">
         <div>
           <p className="eyebrow">Decision record</p>
@@ -46,8 +56,11 @@ export default function RequestInspector() {
         </div>
       </div>
 
-      <form className="request-form" onSubmit={inspect}>
-        <label htmlFor="request-id">Request ID</label>
+      <form className="request-form" onSubmit={inspect} aria-busy={loading}>
+        <div className="request-form-label">
+          <label htmlFor="request-id">Request ID</label>
+          <span className="field-hint" id="request-id-hint">Gateway-issued identifier</span>
+        </div>
         <div className="request-form-row">
           <input
             id="request-id"
@@ -56,11 +69,15 @@ export default function RequestInspector() {
             placeholder="req_…"
             required
             autoComplete="off"
+            aria-describedby="request-id-hint"
           />
           <button type="submit" className="button" disabled={loading || !requestId.trim()}>
             {loading ? "Loading…" : "Inspect request"}
           </button>
         </div>
+        <p className="field-hint request-form-hint">
+          Inspect the stored route and ledger evidence; this does not recompute the decision.
+        </p>
       </form>
 
       {error ? <div className="alert error" role="alert">{error}</div> : null}
@@ -75,11 +92,26 @@ export default function RequestInspector() {
       {record ? (
         <div className="request-record">
           <div className="record-title">
-            <div>
+            <div className="record-identity">
               <p className="eyebrow">Stored request</p>
-              <h3>{record.id}</h3>
+              <h3><code>{record.id}</code></h3>
             </div>
-            <span className="badge">{displayValue(record.status)}</span>
+            <div className="record-actions">
+              <span className={`badge status-badge ${statusTone(record.status)}`}>
+                {displayValue(record.status)}
+              </span>
+              <button
+                type="button"
+                className="button secondary small-button"
+                onClick={() => {
+                  setRequestId("");
+                  setRecord(null);
+                  setError(null);
+                }}
+              >
+                Clear
+              </button>
+            </div>
           </div>
 
           <dl className="definition-grid">
@@ -130,9 +162,14 @@ export default function RequestInspector() {
             <section className="card">
               <h3>Eligibility and exclusion reasons</h3>
               {record.excluded.length > 0 ? (
-                <div className="table-scroll">
+                <div
+                  className="table-scroll"
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Endpoint eligibility exclusions"
+                >
                   <table>
-                    <thead><tr><th>Endpoint</th><th>Reason</th><th>Phase</th></tr></thead>
+                    <thead><tr><th scope="col">Endpoint</th><th scope="col">Reason</th><th scope="col">Phase</th></tr></thead>
                     <tbody>
                       {record.excluded.map((exclusion, index) => (
                         <tr key={`${exclusion.endpoint_id}:${exclusion.reason_code}:${index}`}>
@@ -153,18 +190,23 @@ export default function RequestInspector() {
           <section className="card">
             <h3>Attempts, reservations, and settlements</h3>
             {record.attempts.length > 0 ? (
-              <div className="table-scroll">
+              <div
+                className="table-scroll"
+                tabIndex={0}
+                role="region"
+                aria-label="Provider attempts, reservations, and settlements; scroll horizontally for more columns"
+              >
                 <table className="attempt-table">
                   <thead>
                     <tr>
-                      <th>#</th>
-                      <th>Endpoint</th>
-                      <th>Outcome</th>
-                      <th>TTFT ms</th>
-                      <th>Latency ms</th>
-                      <th>Tokens in / out</th>
-                      <th>Reservation</th>
-                      <th>Settlement</th>
+                      <th scope="col">#</th>
+                      <th scope="col">Endpoint</th>
+                      <th scope="col">Outcome</th>
+                      <th scope="col" className="numeric">TTFT ms</th>
+                      <th scope="col" className="numeric">Latency ms</th>
+                      <th scope="col" className="numeric">Tokens in / out</th>
+                      <th scope="col">Reservation</th>
+                      <th scope="col">Settlement</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -177,15 +219,15 @@ export default function RequestInspector() {
                             {attempt.attempt_id ? <small><code>{attempt.attempt_id}</code></small> : null}
                           </div>
                         </td>
-                        <td>{displayValue(attempt.outcome)}</td>
-                        <td>{formatNumber(attempt.ttft_ms)}</td>
-                        <td>{formatNumber(attempt.latency_ms)}</td>
-                        <td>
+                        <td><span className={`badge status-badge ${statusTone(attempt.outcome)}`}>{displayValue(attempt.outcome)}</span></td>
+                        <td className="numeric">{formatNumber(attempt.ttft_ms)}</td>
+                        <td className="numeric">{formatNumber(attempt.latency_ms)}</td>
+                        <td className="numeric">
                           {formatNumber(attempt.input_tokens)} / {formatNumber(attempt.output_tokens)}
                         </td>
                         <td>
                           <div className="metric-stack">
-                            <span>{displayValue(attempt.reservation_state)}</span>
+                            <span className={`badge status-badge ${statusTone(attempt.reservation_state)}`}>{displayValue(attempt.reservation_state)}</span>
                             <span>Reserved {formatMoney(attempt.reserved_usd)}</span>
                             <span>Price version {displayValue(attempt.price_version)}</span>
                             <span>Period {displayValue(attempt.budget_period)}</span>
@@ -193,7 +235,7 @@ export default function RequestInspector() {
                         </td>
                         <td>
                           <div className="metric-stack">
-                            <span>{displayValue(attempt.settlement_state)}</span>
+                            <span className={`badge status-badge ${statusTone(attempt.settlement_state)}`}>{displayValue(attempt.settlement_state)}</span>
                             <span>Settled {formatMoney(attempt.settled_usd)}</span>
                           </div>
                         </td>
@@ -208,7 +250,7 @@ export default function RequestInspector() {
           </section>
 
           <details className="raw-record">
-            <summary>Stored response JSON</summary>
+            <summary><span>Stored response JSON</span><span className="summary-hint">Raw gateway record</span></summary>
             <pre>{JSON.stringify(record.raw, null, 2) ?? "null"}</pre>
           </details>
         </div>
